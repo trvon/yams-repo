@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, vi } from "vitest";
 import worker from "../src/worker";
 import {
 	createMockEnv,
@@ -467,6 +467,249 @@ describe("YAMS Repository Worker", () => {
 			}
 			expect(cache.matchedKeys).toEqual([]);
 			expect(cache.storedKeys).toEqual([]);
+		});
+	});
+
+	describe("HTTP method enforcement and HEAD optimization", () => {
+		it("returns 405 with Allow: GET, HEAD for disallowed methods on non-API routes", async () => {
+			const bucket = getMockBucket(env);
+			bucket.set("latest.json", '{"version":"1.0.0"}');
+			bucket.set("gpg.key", "key");
+			bucket.set("aptrepo/dists/stable/Release", "release");
+			bucket.set("experimental/aptrepo/dists/experimental/Release", "exp");
+			bucket.set("plugins/yams_ghidra/0.1.0/plugin.tar.gz", "plugin");
+
+			const getSpy = vi.spyOn(bucket, "get");
+			const headSpy = vi.spyOn(bucket, "head");
+			const listSpy = vi.spyOn(bucket, "list");
+
+			const cases = [
+				["POST", "/"],
+				["PUT", "/latest.json"],
+				["DELETE", "/gpg.key"],
+				["POST", "/aptrepo/dists/stable/Release"],
+				["PATCH", "/experimental/aptrepo/dists/experimental/Release"],
+				["DELETE", "/plugins/yams_ghidra/0.1.0/plugin.tar.gz"],
+			] as const;
+
+			for (const [method, path] of cases) {
+				const res = await worker.fetch(
+					createMockRequest(`https://repo.yams.dev${path}`, { method }),
+					env,
+					ctx,
+				);
+				expect(res.status, `${method} ${path}`).toBe(405);
+				expect(res.headers.get("Allow"), `${method} ${path}`).toBe("GET, HEAD");
+			}
+
+			expect(getSpy).not.toHaveBeenCalled();
+			expect(headSpy).not.toHaveBeenCalled();
+			expect(listSpy).not.toHaveBeenCalled();
+		});
+
+		it("supports HEAD on root with empty body and Content-Type header", async () => {
+			const res = await worker.fetch(
+				createMockRequest("https://repo.yams.dev/", { method: "HEAD" }),
+				env,
+				ctx,
+			);
+
+			expect(res.status).toBe(200);
+			expect(res.headers.get("Content-Type")).toBe(
+				"application/json; charset=utf-8",
+			);
+			expect(await res.text()).toBe("");
+		});
+
+		it("uses REPO_BUCKET.head() instead of get() for HEAD requests and preserves headers", async () => {
+			const bucket = getMockBucket(env);
+			const payload = '{"version":"1.2.3"}';
+			bucket.set("latest.json", payload, '"etag-latest"');
+			bucket.set("gpg.key", "PUBLIC-KEY", '"etag-gpg"');
+			bucket.set("plugins/example/1.0.0/plugin.tar.gz", "tarball", '"etag-plg"');
+
+			const getSpy = vi.spyOn(bucket, "get");
+			const headSpy = vi.spyOn(bucket, "head");
+
+			const latestRes = await worker.fetch(
+				createMockRequest("https://repo.yams.dev/latest.json", {
+					method: "HEAD",
+				}),
+				env,
+				ctx,
+			);
+			expect(latestRes.status).toBe(200);
+			expect(latestRes.headers.get("ETag")).toBe('"etag-latest"');
+			expect(latestRes.headers.get("Content-Length")).toBe(
+				String(payload.length),
+			);
+			expect(latestRes.headers.get("Content-Type")).toBe(
+				"application/json; charset=utf-8",
+			);
+			expect(await latestRes.text()).toBe("");
+
+			const gpgRes = await worker.fetch(
+				createMockRequest("https://repo.yams.dev/gpg.key", { method: "HEAD" }),
+				env,
+				ctx,
+			);
+			expect(gpgRes.status).toBe(200);
+			expect(gpgRes.headers.get("Content-Type")).toBe("application/pgp-keys");
+			expect(gpgRes.headers.get("ETag")).toBe('"etag-gpg"');
+			expect(await gpgRes.text()).toBe("");
+
+			const notModifiedRes = await worker.fetch(
+				createMockRequest(
+					"https://repo.yams.dev/plugins/example/1.0.0/plugin.tar.gz",
+					{
+						method: "HEAD",
+						headers: { "If-None-Match": '"etag-plg"' },
+					},
+				),
+				env,
+				ctx,
+			);
+			expect(notModifiedRes.status).toBe(304);
+			expect(notModifiedRes.headers.get("ETag")).toBe('"etag-plg"');
+			expect(await notModifiedRes.text()).toBe("");
+
+			expect(headSpy).toHaveBeenCalledTimes(3);
+			expect(getSpy).not.toHaveBeenCalled();
+		});
+
+		it("checks immutable Cache API for HEAD hits and uses head() on cache misses", async () => {
+			const bucket = getMockBucket(env);
+			bucket.set("aptrepo/pool/yams.deb", "deb-binary", '"deb-etag"');
+			const cache = new RecordingCache();
+			(env as Env & { REPOSITORY_CACHE: Cache }).REPOSITORY_CACHE =
+				cache as unknown as Cache;
+
+			const getSpy = vi.spyOn(bucket, "get");
+			const headSpy = vi.spyOn(bucket, "head");
+
+			// Cold HEAD misses cache, calls head(), does not populate cache
+			const coldHead = await worker.fetch(
+				createMockRequest("https://repo.yams.dev/aptrepo/pool/yams.deb", {
+					method: "HEAD",
+				}),
+				env,
+				ctx,
+			);
+			expect(coldHead.status).toBe(200);
+			expect(coldHead.headers.get("ETag")).toBe('"deb-etag"');
+			expect(coldHead.headers.get("Content-Length")).toBe("10");
+			expect(await coldHead.text()).toBe("");
+			expect(headSpy).toHaveBeenCalledTimes(1);
+			expect(getSpy).not.toHaveBeenCalled();
+			expect(cache.matchedKeys).toHaveLength(1);
+			expect(cache.storedKeys).toHaveLength(0);
+
+			// GET warms the immutable cache
+			const warmGet = await worker.fetch(
+				createMockRequest("https://repo.yams.dev/aptrepo/pool/yams.deb"),
+				env,
+				ctx,
+			);
+			expect(warmGet.status).toBe(200);
+			expect(await warmGet.text()).toBe("deb-binary");
+			expect(getSpy).toHaveBeenCalledTimes(1);
+			expect(cache.storedKeys).toHaveLength(1);
+
+			// Subsequent HEAD hits cache without calling R2 head() or get()
+			const cachedHead = await worker.fetch(
+				createMockRequest("https://repo.yams.dev/aptrepo/pool/yams.deb", {
+					method: "HEAD",
+				}),
+				env,
+				ctx,
+			);
+			expect(cachedHead.status).toBe(200);
+			expect(cachedHead.headers.get("ETag")).toBe('"deb-etag"');
+			expect(cachedHead.headers.get("Cache-Control")).toBe(
+				"public, max-age=31536000, immutable",
+			);
+			expect(await cachedHead.text()).toBe("");
+			expect(headSpy).toHaveBeenCalledTimes(1);
+			expect(getSpy).toHaveBeenCalledTimes(1);
+		});
+	});
+
+	describe("R2 list amplification protection on file-like 404s", () => {
+		it("skips REPO_BUCKET.list() when missing path has a file extension", async () => {
+			const bucket = getMockBucket(env);
+			const listSpy = vi.spyOn(bucket, "list");
+
+			const missingFiles = [
+				"/aptrepo/pool/main/y/yams/missing.deb",
+				"/yumrepo/missing-1.0.0.rpm",
+				"/yumrepo/repodata/missing.xml",
+				"/aptrepo/dists/stable/Packages.gz",
+				"/latest.json",
+				"/gpg.key",
+				"/archrepo/missing.pkg.tar.zst",
+				"/archrepo/yams.db.sig",
+				"/aptrepo/dists/stable/Release.asc",
+			];
+
+			for (const path of missingFiles) {
+				const res = await worker.fetch(
+					createMockRequest(`https://repo.yams.dev${path}`),
+					env,
+					ctx,
+				);
+				expect(res.status, path).toBe(404);
+			}
+
+			expect(listSpy).not.toHaveBeenCalled();
+		});
+
+		it("still redirects extensionless and version directories without trailing slash", async () => {
+			const bucket = getMockBucket(env);
+			bucket.set("aptrepo/dists/stable/Release", "release");
+			bucket.set("plugins/yams_ghidra/0.1.0/plugin.tar.gz", "plugin");
+
+			const dirRes = await worker.fetch(
+				createMockRequest("https://repo.yams.dev/aptrepo/dists/stable"),
+				env,
+				ctx,
+			);
+			expect(dirRes.status).toBe(301);
+			expect(dirRes.headers.get("Location")).toBe("/aptrepo/dists/stable/");
+
+			const versionDirRes = await worker.fetch(
+				createMockRequest("https://repo.yams.dev/plugins/yams_ghidra/0.1.0"),
+				env,
+				ctx,
+			);
+			expect(versionDirRes.status).toBe(301);
+			expect(versionDirRes.headers.get("Location")).toBe(
+				"/plugins/yams_ghidra/0.1.0/",
+			);
+		});
+	});
+
+	describe("Plugin path boundary isolation", () => {
+		it("rejects prefix-confused /plugins-* paths and traversal attempts", async () => {
+			const bucket = getMockBucket(env);
+			bucket.set("plugins-private/secret", "top-secret");
+			bucket.set("latest.json", "root-secret");
+
+			const getSpy = vi.spyOn(bucket, "get");
+
+			const paths = [
+				"/plugins-private/secret",
+				"/plugins/../latest.json",
+				"/plugins/%2e%2e/latest.json",
+				"/plugins/yams_ghidra/%2e%2e/%2e%2e/latest.json",
+			];
+
+			for (const path of paths) {
+				const res = await worker.fetch(createRawPathRequest(path), env, ctx);
+				expect(res.status, path).toBe(404);
+				expect(await res.text(), path).not.toContain("secret");
+			}
+
+			expect(getSpy).not.toHaveBeenCalled();
 		});
 	});
 });

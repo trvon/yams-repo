@@ -55,6 +55,11 @@ interface RepositoryRoute {
 const MUTABLE_CACHE_CONTROL = "public, max-age=0, must-revalidate";
 const DEFAULT_CACHE_CONTROL = "public, max-age=300";
 const IMMUTABLE_CACHE_CONTROL = "public, max-age=31536000, immutable";
+const MAX_INSTALL_BODY_BYTES = 4096;
+const MAX_INSTALL_FIELD_LENGTH = 128;
+const MAX_PLUGIN_SEGMENT_LENGTH = 128;
+const PLUGIN_SEGMENT_RE = /^[a-zA-Z0-9._-]+$/;
+const FILE_EXTENSION_RE = /^[^./][^/]*\.[a-zA-Z][a-zA-Z0-9]{0,15}$/;
 
 const SECURITY_HEADERS: Record<string, string> = {
 	"X-Content-Type-Options": "nosniff",
@@ -114,6 +119,52 @@ function notFound(msg: string, cfId?: string) {
 	});
 }
 
+function methodNotAllowed(allow: string, includeCors = false): Response {
+	const headers = new Headers();
+	addSecurityHeaders(headers);
+	if (includeCors) {
+		addCorsHeaders(headers);
+	}
+	headers.set("Allow", allow);
+	headers.set("Content-Type", "application/json; charset=utf-8");
+	return new Response(JSON.stringify({ error: "Method not allowed" }), {
+		status: 405,
+		headers,
+	});
+}
+
+function maybeStripBodyForHead(req: Request, res: Response): Response {
+	if (req.method !== "HEAD" || res.body === null) {
+		return res;
+	}
+	res.body.cancel();
+	return new Response(null, { status: res.status, headers: res.headers });
+}
+
+function hasFileExtension(key: string): boolean {
+	const lastSlash = key.lastIndexOf("/");
+	const segment = lastSlash >= 0 ? key.slice(lastSlash + 1) : key;
+	// Match a file-like extension starting with a letter (e.g. .deb, .rpm, .xml,
+	// .gz, .json, .zst, .sig, .asc, .key) so version directories like "0.1.0"
+	// can still redirect to a trailing slash.
+	return FILE_EXTENSION_RE.test(segment);
+}
+
+function hasReadableBody(obj: R2Object | R2ObjectBody): obj is R2ObjectBody {
+	return "body" in obj;
+}
+
+function isValidPluginSegment(segment: string): boolean {
+	return (
+		segment.length > 0 &&
+		segment.length <= MAX_PLUGIN_SEGMENT_LENGTH &&
+		segment !== "." &&
+		segment !== ".." &&
+		!segment.includes("..") &&
+		PLUGIN_SEGMENT_RE.test(segment)
+	);
+}
+
 async function serveObjectOrDirectory(
 	env: Env,
 	key: string,
@@ -122,18 +173,20 @@ async function serveObjectOrDirectory(
 	ctx: ExecutionContext,
 	channel?: RepositoryChannel,
 ): Promise<Response> {
+	if (req.method !== "GET" && req.method !== "HEAD") {
+		return methodNotAllowed("GET, HEAD");
+	}
+	const isHead = req.method === "HEAD";
+
 	// Check if path ends with / (directory request)
 	if (displayPath.endsWith("/")) {
 		const acceptJson =
 			req.headers.get("Accept")?.includes("application/json") || false;
-		return listDirectory(env, key, displayPath, acceptJson);
+		return listDirectory(env, key, displayPath, acceptJson, isHead);
 	}
 
 	const isImmutable = immutable(key);
-	const cache =
-		isImmutable && channel && req.method === "GET"
-			? repositoryCache(env)
-			: undefined;
+	const cache = isImmutable && channel ? repositoryCache(env) : undefined;
 	const cacheRequest =
 		cache && channel ? immutableCacheRequest(req, channel, key) : undefined;
 	if (cache && cacheRequest) {
@@ -144,28 +197,39 @@ async function serveObjectOrDirectory(
 				cached.body?.cancel();
 				return new Response(null, { status: 304, headers: cached.headers });
 			}
+			if (isHead) {
+				cached.body?.cancel();
+				return new Response(null, {
+					status: cached.status,
+					headers: cached.headers,
+				});
+			}
 			return cached;
 		}
 	}
 
-	// Try to serve as file
-	const obj = await env.REPO_BUCKET.get(key);
+	// Fetch metadata only for HEAD; fetch full object for GET
+	const obj: R2Object | R2ObjectBody | null = isHead
+		? await env.REPO_BUCKET.head(key)
+		: await env.REPO_BUCKET.get(key);
 
 	// If object not found, check if this should be a directory redirect
 	if (!obj) {
-		// Try listing with this prefix to see if it's a directory
-		const listing = await env.REPO_BUCKET.list({
-			prefix: key.endsWith("/") ? key : key + "/",
-			delimiter: "/",
-			limit: 1,
-		});
-
-		if (listing.objects.length > 0 || listing.delimitedPrefixes.length > 0) {
-			// This is a directory, redirect to add trailing slash
-			return new Response(null, {
-				status: 301,
-				headers: { Location: displayPath + "/" },
+		if (!hasFileExtension(key)) {
+			// Try listing with this prefix to see if it's a directory
+			const listing = await env.REPO_BUCKET.list({
+				prefix: key.endsWith("/") ? key : key + "/",
+				delimiter: "/",
+				limit: 1,
 			});
+
+			if (listing.objects.length > 0 || listing.delimitedPrefixes.length > 0) {
+				// This is a directory, redirect to add trailing slash
+				return new Response(null, {
+					status: 301,
+					headers: { Location: displayPath + "/" },
+				});
+			}
 		}
 
 		return notFound("object not found", req.headers.get("CF-Ray") || undefined);
@@ -197,11 +261,20 @@ async function serveObjectOrDirectory(
 	const ifNone = req.headers.get("If-None-Match");
 	if (ifNone && ifNone === etag) {
 		// Must cancel the body to avoid resource leak
-		obj.body?.cancel?.();
+		if (hasReadableBody(obj)) {
+			obj.body?.cancel?.();
+		}
 		return new Response(null, { status: 304, headers });
 	}
 
-	const response = new Response(obj.body, { status: 200, headers });
+	if (isHead || !hasReadableBody(obj)) {
+		return new Response(null, { status: 200, headers });
+	}
+
+	const response = new Response(obj.body, {
+		status: 200,
+		headers,
+	});
 	if (cache && cacheRequest) {
 		ctx.waitUntil(
 			cache.put(cacheRequest, response.clone()).catch((error: unknown) => {
@@ -341,6 +414,7 @@ async function listDirectory(
 	prefix: string,
 	displayPath: string,
 	acceptJson: boolean,
+	isHead = false,
 ): Promise<Response> {
 	// Ensure prefix doesn't start with /
 	const normalizedPrefix = normalizePath(prefix);
@@ -349,10 +423,23 @@ async function listDirectory(
 	const listing = await env.REPO_BUCKET.list({
 		prefix: normalizedPrefix,
 		delimiter: "/",
+		...(isHead ? { limit: 1 } : {}),
 	});
 
 	if (listing.objects.length === 0 && listing.delimitedPrefixes.length === 0) {
 		return notFound("directory not found");
+	}
+
+	if (isHead) {
+		const headers = new Headers();
+		addSecurityHeaders(headers);
+		if (acceptJson) {
+			headers.set("Content-Type", "application/json; charset=utf-8");
+		} else {
+			headers.set("Content-Type", "text/html; charset=utf-8");
+			headers.set("Cache-Control", MUTABLE_CACHE_CONTROL);
+		}
+		return new Response(null, { status: 200, headers });
 	}
 
 	// Extract just the filenames/dirnames from the full keys
@@ -481,16 +568,18 @@ function generateBreadcrumbs(path: string): string {
 }
 
 function shouldRateLimit(path: string): boolean {
-	// Apply rate limiting to package downloads and API endpoints
-	// Skip rate limiting for directory listings and metadata files
+	// Rate-limit all R2-backed repository, plugin, and API routes (including
+	// directory listings and mutable metadata) while leaving the static root
+	// service index exempt.
 	return (
-		path.endsWith(".deb") ||
-		path.endsWith(".rpm") ||
-		path.endsWith(".pkg.tar.zst") ||
-		path.endsWith(".tar.gz") ||
-		path.startsWith("/api/") ||
+		hasPathBoundary(path, "/api") ||
+		hasPathBoundary(path, "/aptrepo") ||
+		hasPathBoundary(path, "/yumrepo") ||
+		hasPathBoundary(path, "/archrepo") ||
+		hasPathBoundary(path, "/experimental") ||
+		hasPathBoundary(path, "/plugins") ||
 		path === "/latest.json" ||
-		path === "/experimental/latest.json"
+		path === "/gpg.key"
 	);
 }
 
@@ -697,29 +786,118 @@ async function handlePluginApiLatest(
 	return handlePluginApiVersion(env, pluginName, latestVersion);
 }
 
-async function handlePluginApiInstall(req: Request): Promise<Response> {
-	try {
-		const body = (await req.json()) as {
-			version?: string;
-			platform?: string;
-			yams_version?: string;
-		};
+type ReadBodyResult =
+	| { ok: true; text: string }
+	| { ok: false; status: 400 | 413; error: string };
 
-		if (!body.version || !body.platform || !body.yams_version) {
-			return jsonResponse(
-				{
-					error:
-						"Invalid request body. Required: version, platform, yams_version",
-				},
-				400,
-			);
+async function readBoundedTextBody(
+	req: Request,
+	maxBytes: number,
+): Promise<ReadBodyResult> {
+	const contentLengthHeader = req.headers.get("Content-Length");
+	if (contentLengthHeader !== null) {
+		const trimmed = contentLengthHeader.trim();
+		if (!/^\d+$/.test(trimmed)) {
+			return { ok: false, status: 400, error: "Invalid Content-Length header" };
 		}
-
-		// Track installation metrics (in production, this would update a counter in R2 or KV)
-		return jsonResponse({ success: true }, 200, 0);
-	} catch {
-		return jsonResponse({ error: "Invalid JSON body" }, 400);
+		const declaredLength = Number(trimmed);
+		if (!Number.isSafeInteger(declaredLength) || declaredLength > maxBytes) {
+			return {
+				ok: false,
+				status: 413,
+				error: `Payload too large (max ${maxBytes} bytes)`,
+			};
+		}
 	}
+
+	if (!req.body) {
+		return { ok: true, text: "" };
+	}
+
+	const reader = req.body.getReader();
+	const chunks: Uint8Array[] = [];
+	let totalBytes = 0;
+
+	try {
+		while (true) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			if (!value) continue;
+			totalBytes += value.byteLength;
+			if (totalBytes > maxBytes) {
+				await reader.cancel();
+				return {
+					ok: false,
+					status: 413,
+					error: `Payload too large (max ${maxBytes} bytes)`,
+				};
+			}
+			chunks.push(value);
+		}
+	} finally {
+		reader.releaseLock();
+	}
+
+	const combined = new Uint8Array(totalBytes);
+	let offset = 0;
+	for (const chunk of chunks) {
+		combined.set(chunk, offset);
+		offset += chunk.byteLength;
+	}
+
+	return { ok: true, text: new TextDecoder().decode(combined) };
+}
+
+function isValidInstallField(value: unknown): value is string {
+	return (
+		typeof value === "string" &&
+		value.trim().length > 0 &&
+		value.length <= MAX_INSTALL_FIELD_LENGTH
+	);
+}
+
+async function handlePluginApiInstall(req: Request): Promise<Response> {
+	const readResult = await readBoundedTextBody(req, MAX_INSTALL_BODY_BYTES);
+	if (!readResult.ok) {
+		return jsonResponse({ error: readResult.error }, readResult.status, 0);
+	}
+
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(readResult.text) as unknown;
+	} catch {
+		return jsonResponse({ error: "Invalid JSON body" }, 400, 0);
+	}
+
+	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+		return jsonResponse(
+			{
+				error:
+					"Invalid request body. Required: version, platform, yams_version",
+			},
+			400,
+			0,
+		);
+	}
+
+	const body = parsed as Record<string, unknown>;
+	if (
+		!isValidInstallField(body.version) ||
+		!isValidInstallField(body.platform) ||
+		!isValidInstallField(body.yams_version)
+	) {
+		return jsonResponse(
+			{
+				error:
+					"Invalid request body. Required non-empty strings (max 128 chars): version, platform, yams_version",
+			},
+			400,
+			0,
+		);
+	}
+
+	// Track installation metrics (in production, this would update a counter in R2 or KV)
+	return jsonResponse({ success: true }, 200, 0);
 }
 
 async function handlePluginApi(
@@ -737,129 +915,174 @@ async function handlePluginApi(
 
 	// /api/v1/plugins
 	if (pathParts.length === 0) {
+		if (req.method !== "GET" && req.method !== "HEAD") {
+			return methodNotAllowed("GET, HEAD", true);
+		}
 		return handlePluginApiList(env);
 	}
 
+	if (pathParts.length > 2) {
+		return jsonResponse({ error: "Unknown API endpoint" }, 404);
+	}
+
 	const pluginName = pathParts[0];
+	if (!isValidPluginSegment(pluginName)) {
+		return jsonResponse({ error: "Invalid plugin name" }, 400);
+	}
 
 	// /api/v1/plugins/:name
 	if (pathParts.length === 1) {
+		if (req.method !== "GET" && req.method !== "HEAD") {
+			return methodNotAllowed("GET, HEAD", true);
+		}
 		return handlePluginApiGet(env, pluginName);
 	}
 
 	const action = pathParts[1];
 
+	// /api/v1/plugins/:name/install
+	if (action === "install") {
+		if (req.method !== "POST") {
+			return methodNotAllowed("POST", true);
+		}
+		return handlePluginApiInstall(req);
+	}
+
 	// /api/v1/plugins/:name/versions
 	if (action === "versions") {
+		if (req.method !== "GET" && req.method !== "HEAD") {
+			return methodNotAllowed("GET, HEAD", true);
+		}
 		return handlePluginApiVersions(env, pluginName);
 	}
 
 	// /api/v1/plugins/:name/latest
 	if (action === "latest") {
+		if (req.method !== "GET" && req.method !== "HEAD") {
+			return methodNotAllowed("GET, HEAD", true);
+		}
 		return handlePluginApiLatest(env, pluginName);
 	}
 
-	// /api/v1/plugins/:name/install
-	if (action === "install" && req.method === "POST") {
-		return handlePluginApiInstall(req);
-	}
-
 	// /api/v1/plugins/:name/:version
-	if (pathParts.length === 2) {
-		return handlePluginApiVersion(env, pluginName, action);
+	if (!isValidPluginSegment(action)) {
+		return jsonResponse({ error: "Invalid plugin version" }, 400);
+	}
+	if (req.method !== "GET" && req.method !== "HEAD") {
+		return methodNotAllowed("GET, HEAD", true);
+	}
+	return handlePluginApiVersion(env, pluginName, action);
+}
+
+async function handleRequest(
+	req: Request,
+	env: Env,
+	ctx: ExecutionContext,
+): Promise<Response> {
+	const url = new URL(req.url);
+	const path = url.pathname;
+	const repositoryPath = rawPathname(req.url);
+
+	// Apply rate limiting for R2-backed repository, plugin, and API endpoints
+	if (shouldRateLimit(path) && env.RATE_LIMITER) {
+		try {
+			const clientIp = req.headers.get("CF-Connecting-IP") || "unknown";
+			const { success } = await env.RATE_LIMITER.limit({ key: clientIp });
+			if (!success) {
+				return rateLimitExceeded();
+			}
+		} catch (e) {
+			// Rate limiter binding may not be configured; allow request through
+			console.warn("Rate limiter error (allowing request):", e);
+		}
 	}
 
-	return jsonResponse({ error: "Unknown API endpoint" }, 404);
+	if (path === "/" || path === "") {
+		if (req.method !== "GET" && req.method !== "HEAD") {
+			return methodNotAllowed("GET, HEAD");
+		}
+		const body = JSON.stringify(
+			{
+				service: "yams-repo",
+				endpoints: {
+					apt: "/aptrepo",
+					yum: "/yumrepo",
+					arch: "/archrepo",
+					manifest: "/latest.json",
+					gpg_key: "/gpg.key",
+				},
+			},
+			null,
+			2,
+		);
+		return new Response(req.method === "HEAD" ? null : body, {
+			headers: { "Content-Type": "application/json; charset=utf-8" },
+		});
+	}
+
+	const repositoryRoute = resolveRepositoryRoute(repositoryPath, env);
+	if (repositoryRoute) {
+		return serveObjectOrDirectory(
+			env,
+			repositoryRoute.key,
+			repositoryPath,
+			req,
+			ctx,
+			repositoryRoute.channel,
+		);
+	}
+	if (isRepositoryCandidate(repositoryPath)) {
+		return notFound("unknown route", req.headers.get("CF-Ray") || undefined);
+	}
+
+	// Plugin Registry API
+	if (hasPathBoundary(path, "/api/v1/plugins")) {
+		if (
+			!hasPathBoundary(repositoryPath, "/api/v1/plugins") ||
+			isUnsafeRepositoryPath(repositoryPath)
+		) {
+			return jsonResponse({ error: "Unknown API endpoint" }, 404);
+		}
+		const suffix = path.slice("/api/v1/plugins".length);
+		const apiPath = suffix.startsWith("/") ? suffix.slice(1) : suffix;
+		const pathParts = apiPath.length > 0 ? apiPath.split("/") : [];
+		return handlePluginApi(env, req, pathParts);
+	}
+
+	// Plugin repo paths (file downloads)
+	if (hasPathBoundary(repositoryPath, "/plugins")) {
+		if (isUnsafeRepositoryPath(repositoryPath)) {
+			return notFound("unknown route", req.headers.get("CF-Ray") || undefined);
+		}
+		const key = normalizePath(repositoryPath);
+		return serveObjectOrDirectory(env, key, repositoryPath, req, ctx);
+	}
+
+	return notFound("unknown route", req.headers.get("CF-Ray") || undefined);
 }
 
 export default {
 	async fetch(
 		req: Request,
 		env: Env,
-		_ctx: ExecutionContext,
+		ctx: ExecutionContext,
 	): Promise<Response> {
 		try {
-			const url = new URL(req.url);
-			const path = url.pathname;
-			const repositoryPath = rawPathname(req.url);
-
-			// Apply rate limiting for downloads and API endpoints
-			if (shouldRateLimit(path) && env.RATE_LIMITER) {
-				try {
-					const clientIp = req.headers.get("CF-Connecting-IP") || "unknown";
-					const { success } = await env.RATE_LIMITER.limit({ key: clientIp });
-					if (!success) {
-						return rateLimitExceeded();
-					}
-				} catch (e) {
-					// Rate limiter binding may not be configured; allow request through
-					console.warn("Rate limiter error (allowing request):", e);
-				}
-			}
-
-			if (path === "/" || path === "") {
-				return new Response(
-					JSON.stringify(
-						{
-							service: "yams-repo",
-							endpoints: {
-								apt: "/aptrepo",
-								yum: "/yumrepo",
-								arch: "/archrepo",
-								manifest: "/latest.json",
-								gpg_key: "/gpg.key",
-							},
-						},
-						null,
-						2,
-					),
-					{ headers: { "Content-Type": "application/json; charset=utf-8" } },
-				);
-			}
-
-			const repositoryRoute = resolveRepositoryRoute(repositoryPath, env);
-			if (repositoryRoute) {
-				return serveObjectOrDirectory(
-					env,
-					repositoryRoute.key,
-					repositoryPath,
-					req,
-					_ctx,
-					repositoryRoute.channel,
-				);
-			}
-			if (isRepositoryCandidate(repositoryPath)) {
-				return notFound(
-					"unknown route",
-					req.headers.get("CF-Ray") || undefined,
-				);
-			}
-
-			// Plugin Registry API
-			if (path.startsWith("/api/v1/plugins")) {
-				const apiPath = path.replace("/api/v1/plugins", "").replace(/^\//, "");
-				const pathParts = apiPath.length > 0 ? apiPath.split("/") : [];
-				return handlePluginApi(env, req, pathParts);
-			}
-
-			// Plugin repo paths (file downloads)
-			if (path.startsWith("/plugins")) {
-				const key = normalizePath(path);
-				return serveObjectOrDirectory(env, key, path, req, _ctx);
-			}
-
-			return notFound("unknown route", req.headers.get("CF-Ray") || undefined);
+			return maybeStripBodyForHead(req, await handleRequest(req, env, ctx));
 		} catch (err) {
 			console.error("Worker unhandled error:", err);
-			return new Response(
-				JSON.stringify({
-					error: "Internal server error",
-					message: String(err),
-				}),
-				{
-					status: 500,
-					headers: { "Content-Type": "application/json; charset=utf-8" },
-				},
+			return maybeStripBodyForHead(
+				req,
+				new Response(
+					JSON.stringify({
+						error: "Internal server error",
+						message: String(err),
+					}),
+					{
+						status: 500,
+						headers: { "Content-Type": "application/json; charset=utf-8" },
+					},
+				),
 			);
 		}
 	},

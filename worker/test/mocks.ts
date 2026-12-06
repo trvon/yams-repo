@@ -1,8 +1,7 @@
 // Mock R2 bucket for testing
 import type { Env } from "../src/worker";
 
-export class MockR2ObjectBody {
-	public bodyUsed = false;
+export class MockR2Object {
 	public size: number;
 	public etag: string;
 	public httpMetadata: Record<string, string> = {};
@@ -10,18 +9,31 @@ export class MockR2ObjectBody {
 	public range?: { offset: number; length: number };
 	public checksums = { toJSON: () => ({}) };
 	public version = "";
-	public key = "";
-	public uploaded = new Date();
 	public storageClass = "STANDARD";
 	public writeHttpMetadata = () => {};
 
 	constructor(
-		public body: ReadableStream,
+		public key: string,
 		public httpEtag: string,
-		private content: ArrayBuffer,
+		size: number,
+		public uploaded: Date = new Date(),
 	) {
-		this.size = content.byteLength;
+		this.size = size;
 		this.etag = httpEtag;
+	}
+}
+
+export class MockR2ObjectBody extends MockR2Object {
+	public bodyUsed = false;
+
+	constructor(
+		public body: ReadableStream,
+		httpEtag: string,
+		private content: ArrayBuffer,
+		key = "",
+		uploaded = new Date(),
+	) {
+		super(key, httpEtag, content.byteLength, uploaded);
 	}
 
 	async arrayBuffer(): Promise<ArrayBuffer> {
@@ -85,7 +97,25 @@ export class MockR2Bucket {
 			},
 		});
 
-		return new MockR2ObjectBody(stream, obj.etag, obj.content);
+		return new MockR2ObjectBody(
+			stream,
+			obj.etag,
+			obj.content,
+			key,
+			obj.uploaded || new Date(),
+		);
+	}
+
+	async head(key: string): Promise<MockR2Object | null> {
+		const obj = this.objects.get(key);
+		if (!obj) return null;
+
+		return new MockR2Object(
+			key,
+			obj.etag,
+			obj.content.byteLength,
+			obj.uploaded || new Date(),
+		);
 	}
 
 	async list(options?: {
@@ -152,10 +182,6 @@ export class MockR2Bucket {
 	}
 
 	// Unused R2Bucket methods (required by interface)
-	async head(_key: string): Promise<never> {
-		throw new Error("head() not implemented in mock");
-	}
-
 	async put(
 		_key: string,
 		_value: ReadableStream | ArrayBuffer | string,
