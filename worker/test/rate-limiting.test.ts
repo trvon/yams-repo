@@ -103,8 +103,8 @@ describe('Rate Limiting', () => {
     });
   });
 
-  describe('Paths excluded from rate limiting', () => {
-    it('should NOT rate limit directory listings', async () => {
+  describe('Repository, directory, and metadata routes', () => {
+    it('should rate limit directory listings', async () => {
       getMockBucket(env).set('aptrepo/dists/stable/Release', 'test');
       getMockRateLimiter(env).setExceeded('192.168.3.1');
 
@@ -113,12 +113,23 @@ describe('Rate Limiting', () => {
       });
       const res = await worker.fetch(req, env, ctx);
 
-      // Should return 200 (directory listing), not 429
-      expect(res.status).toBe(200);
-      expect(res.headers.get('Content-Type')).toBe('text/html; charset=utf-8');
+      expect(res.status).toBe(429);
+      expect(res.headers.get('Retry-After')).toBe('60');
     });
 
-    it('should NOT rate limit metadata files (Release, Packages)', async () => {
+    it('should rate limit plugin directory listings', async () => {
+      getMockBucket(env).set('plugins/yams_ghidra/0.1.0/manifest.json', '{}');
+      getMockRateLimiter(env).setExceeded('192.168.3.5');
+
+      const req = createMockRequest('https://repo.yams.dev/plugins/', {
+        headers: { 'CF-Connecting-IP': '192.168.3.5' },
+      });
+      const res = await worker.fetch(req, env, ctx);
+
+      expect(res.status).toBe(429);
+    });
+
+    it('should rate limit metadata files (Release, Packages)', async () => {
       getMockBucket(env).set('aptrepo/dists/stable/Release', 'test metadata');
       getMockRateLimiter(env).setExceeded('192.168.3.2');
 
@@ -127,10 +138,10 @@ describe('Rate Limiting', () => {
       });
       const res = await worker.fetch(req, env, ctx);
 
-      expect(res.status).toBe(200);
+      expect(res.status).toBe(429);
     });
 
-    it('should NOT rate limit GPG key', async () => {
+    it('should rate limit GPG key', async () => {
       getMockBucket(env).set('gpg.key', '-----BEGIN PGP PUBLIC KEY BLOCK-----');
       getMockRateLimiter(env).setExceeded('192.168.3.3');
 
@@ -139,9 +150,23 @@ describe('Rate Limiting', () => {
       });
       const res = await worker.fetch(req, env, ctx);
 
-      expect(res.status).toBe(200);
+      expect(res.status).toBe(429);
     });
 
+    it('should rate limit plugin manifest/file paths', async () => {
+      getMockBucket(env).set('plugins/yams_ghidra/0.1.0/manifest.json', '{}');
+      getMockRateLimiter(env).setExceeded('192.168.3.6');
+
+      const req = createMockRequest('https://repo.yams.dev/plugins/yams_ghidra/0.1.0/manifest.json', {
+        headers: { 'CF-Connecting-IP': '192.168.3.6' },
+      });
+      const res = await worker.fetch(req, env, ctx);
+
+      expect(res.status).toBe(429);
+    });
+  });
+
+  describe('Paths excluded from rate limiting', () => {
     it('should NOT rate limit root endpoint', async () => {
       getMockRateLimiter(env).setExceeded('192.168.3.4');
 
@@ -153,6 +178,17 @@ describe('Rate Limiting', () => {
       expect(res.status).toBe(200);
       const body = await res.json() as JsonObject;
       expect(body.service).toBe('yams-repo');
+    });
+
+    it('should NOT rate limit unknown non-R2 routes', async () => {
+      getMockRateLimiter(env).setExceeded('192.168.3.7');
+
+      const req = createMockRequest('https://repo.yams.dev/unknown/path', {
+        headers: { 'CF-Connecting-IP': '192.168.3.7' },
+      });
+      const res = await worker.fetch(req, env, ctx);
+
+      expect(res.status).toBe(404);
     });
   });
 
