@@ -5,6 +5,7 @@ import {
 	createMockRequest,
 	MockExecutionContext,
 	getMockBucket,
+	getMockRateLimiter,
 } from "./mocks";
 import type { Env } from "../src/worker";
 
@@ -350,6 +351,16 @@ describe("YAMS Repository Worker", () => {
 				ctx,
 			);
 			expect(lowerWeakRes.status).toBe(200);
+
+			// Strict RFC 9110 §13.1.2: "*" is only a wildcard when standalone, not inside a list
+			const listStarRes = await worker.fetch(
+				createMockRequest("https://repo.yams.dev/latest.json", {
+					headers: { "If-None-Match": '"other", *' },
+				}),
+				env,
+				ctx,
+			);
+			expect(listStarRes.status).toBe(200);
 		});
 
 		it("supports RFC 9110 If-None-Match on cached immutable responses", async () => {
@@ -389,6 +400,18 @@ describe("YAMS Repository Worker", () => {
 			}
 
 			expect(getSpy).not.toHaveBeenCalled();
+
+			// Strict RFC 9110 §13.1.2: list containing "*" does not match cached response
+			const listStarCached = await worker.fetch(
+				createMockRequest("https://repo.yams.dev/aptrepo/pool/yams.deb", {
+					headers: { "If-None-Match": '"other", *' },
+				}),
+				env,
+				ctx,
+			);
+			expect(listStarCached.status).toBe(200);
+			expect(await listStarCached.text()).toBe("deb-bytes");
+			expect(getSpy).not.toHaveBeenCalled();
 		});
 	});
 
@@ -412,14 +435,123 @@ describe("YAMS Repository Worker", () => {
 			const body = (await res.json()) as JsonObject;
 			expect(body.cfRay).toBe("test-ray-id");
 		});
+
+		it("sanitizes 500 responses, sets no-store and security headers, and logs CF-Ray + error", async () => {
+			const bucket = getMockBucket(env);
+			const secretError = new Error("R2 internal bucket secret-token-xyz failed");
+			vi.spyOn(bucket, "get").mockRejectedValueOnce(secretError);
+			const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+			try {
+				const req = createMockRequest("https://repo.yams.dev/latest.json", {
+					headers: { "CF-Ray": "ray-500-abc" },
+				});
+				const res = await worker.fetch(req, env, ctx);
+
+				expect(res.status).toBe(500);
+				expect(res.headers.get("Content-Type")).toBe(
+					"application/json; charset=utf-8",
+				);
+				expect(res.headers.get("Cache-Control")).toBe("no-store");
+				expect(res.headers.get("X-Content-Type-Options")).toBe("nosniff");
+				expect(res.headers.get("X-Frame-Options")).toBe("DENY");
+				expect(res.headers.get("Referrer-Policy")).toBe("no-referrer");
+				expect(res.headers.get("X-XSS-Protection")).toBe("1; mode=block");
+				expect(res.headers.get("Permissions-Policy")).toBe(
+					"geolocation=(), microphone=(), camera=()",
+				);
+
+				const rawText = await res.text();
+				expect(rawText).not.toContain("secret-token-xyz");
+				expect(rawText).not.toContain("R2 internal");
+				expect(JSON.parse(rawText)).toEqual({ error: "Internal Server Error" });
+
+				expect(errorSpy).toHaveBeenCalledTimes(1);
+				expect(errorSpy).toHaveBeenCalledWith("Worker unhandled error:", {
+					cfRay: "ray-500-abc",
+					error: secretError,
+				});
+			} finally {
+				errorSpy.mockRestore();
+			}
+		});
+
+		it("applies uniform security headers across /, 301, 404, 405, and 429 responses", async () => {
+			const bucket = getMockBucket(env);
+			bucket.set("aptrepo/dists/stable/Release", "release");
+
+			const expectSecurityHeaders = (res: Response, label: string) => {
+				expect(res.headers.get("X-Content-Type-Options"), label).toBe("nosniff");
+				expect(res.headers.get("X-Frame-Options"), label).toBe("DENY");
+				expect(res.headers.get("Referrer-Policy"), label).toBe("no-referrer");
+				expect(res.headers.get("X-XSS-Protection"), label).toBe("1; mode=block");
+				expect(res.headers.get("Permissions-Policy"), label).toBe(
+					"geolocation=(), microphone=(), camera=()",
+				);
+			};
+
+			// 200 root
+			const rootRes = await worker.fetch(
+				createMockRequest("https://repo.yams.dev/"),
+				env,
+				ctx,
+			);
+			expect(rootRes.status).toBe(200);
+			expectSecurityHeaders(rootRes, "200 /");
+
+			// 301 directory redirect
+			const redirectRes = await worker.fetch(
+				createMockRequest("https://repo.yams.dev/aptrepo/dists/stable"),
+				env,
+				ctx,
+			);
+			expect(redirectRes.status).toBe(301);
+			expect(redirectRes.headers.get("Location")).toBe("/aptrepo/dists/stable/");
+			expectSecurityHeaders(redirectRes, "301 redirect");
+
+			// 404 not found
+			const notFoundRes = await worker.fetch(
+				createMockRequest("https://repo.yams.dev/unknown"),
+				env,
+				ctx,
+			);
+			expect(notFoundRes.status).toBe(404);
+			expect(notFoundRes.headers.get("Cache-Control")).toBe("no-store");
+			expectSecurityHeaders(notFoundRes, "404");
+
+			// 405 method not allowed
+			const methodRes = await worker.fetch(
+				createMockRequest("https://repo.yams.dev/", { method: "POST" }),
+				env,
+				ctx,
+			);
+			expect(methodRes.status).toBe(405);
+			expect(methodRes.headers.get("Allow")).toBe("GET, HEAD");
+			expectSecurityHeaders(methodRes, "405");
+
+			// 429 rate limited
+			getMockRateLimiter(env).setExceeded("198.51.100.1");
+			const rateLimitedRes = await worker.fetch(
+				createMockRequest("https://repo.yams.dev/aptrepo/dists/stable/Release", {
+					headers: { "CF-Connecting-IP": "198.51.100.1" },
+				}),
+				env,
+				ctx,
+			);
+			expect(rateLimitedRes.status).toBe(429);
+			expect(rateLimitedRes.headers.get("Retry-After")).toBe("60");
+			expect(rateLimitedRes.headers.get("Cache-Control")).toBe("no-store");
+			expectSecurityHeaders(rateLimitedRes, "429");
+		});
 	});
 
 	describe("Content-Type detection", () => {
 		it("should detect .json files", async () => {
-			getMockBucket(env).set("test.json", "{}");
+			getMockBucket(env).set("aptrepo/test.json", "{}");
 			const req = createMockRequest("https://repo.yams.dev/aptrepo/test.json");
 			const res = await worker.fetch(req, env, ctx);
 
+			expect(res.status).toBe(200);
 			expect(res.headers.get("Content-Type")).toBe(
 				"application/json; charset=utf-8",
 			);
@@ -432,6 +564,7 @@ describe("YAMS Repository Worker", () => {
 			);
 			const res = await worker.fetch(req, env, ctx);
 
+			expect(res.status).toBe(200);
 			expect(res.headers.get("Content-Type")).toBe("application/gzip");
 		});
 
@@ -445,6 +578,7 @@ describe("YAMS Repository Worker", () => {
 			);
 			const res = await worker.fetch(req, env, ctx);
 
+			expect(res.status).toBe(200);
 			expect(res.headers.get("Content-Type")).toBe("application/x-xz");
 		});
 	});
@@ -472,6 +606,53 @@ describe("YAMS Repository Worker", () => {
 				expect(response.status, path).toBe(200);
 				expect(await response.text(), path).toBe(expected);
 			}
+		});
+
+		it("uses env.LATEST_MANIFEST (with latest.json fallback) for both stable and experimental manifests", async () => {
+			const bucket = getMockBucket(env);
+			bucket.set("custom-manifest.json", '{"channel":"stable-custom"}');
+			bucket.set(
+				"experimental/custom-manifest.json",
+				'{"channel":"exp-custom"}',
+			);
+			env.LATEST_MANIFEST = "custom-manifest.json";
+
+			const stableRes = await worker.fetch(
+				createMockRequest("https://repo.yams.dev/latest.json"),
+				env,
+				ctx,
+			);
+			expect(stableRes.status).toBe(200);
+			expect(await stableRes.text()).toBe('{"channel":"stable-custom"}');
+
+			const expRes = await worker.fetch(
+				createMockRequest("https://repo.yams.dev/experimental/latest.json"),
+				env,
+				ctx,
+			);
+			expect(expRes.status).toBe(200);
+			expect(await expRes.text()).toBe('{"channel":"exp-custom"}');
+
+			// Empty LATEST_MANIFEST falls back to "latest.json"
+			bucket.set("latest.json", '{"channel":"stable-default"}');
+			bucket.set("experimental/latest.json", '{"channel":"exp-default"}');
+			env.LATEST_MANIFEST = "";
+
+			const fallbackStable = await worker.fetch(
+				createMockRequest("https://repo.yams.dev/latest.json"),
+				env,
+				ctx,
+			);
+			expect(fallbackStable.status).toBe(200);
+			expect(await fallbackStable.text()).toBe('{"channel":"stable-default"}');
+
+			const fallbackExp = await worker.fetch(
+				createMockRequest("https://repo.yams.dev/experimental/latest.json"),
+				env,
+				ctx,
+			);
+			expect(fallbackExp.status).toBe(200);
+			expect(await fallbackExp.text()).toBe('{"channel":"exp-default"}');
 		});
 
 		it("rejects prefix-confused repository routes", async () => {
