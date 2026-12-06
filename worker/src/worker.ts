@@ -60,6 +60,18 @@ const MAX_INSTALL_FIELD_LENGTH = 128;
 const MAX_PLUGIN_SEGMENT_LENGTH = 128;
 const PLUGIN_SEGMENT_RE = /^[a-zA-Z0-9._-]+$/;
 const FILE_EXTENSION_RE = /^[^./][^/]*\.[a-zA-Z][a-zA-Z0-9]{0,15}$/;
+const KNOWN_EXTENSIONLESS_FILES = new Set([
+	"InRelease",
+	"Release",
+	"Packages",
+	"Sources",
+]);
+const DOTTED_PRERELEASE_DIR_RE = /(?:\.g[0-9a-f]{4,}|\.rc\d+)$/i;
+const DEFAULT_R2_MAX_PAGES = 10;
+const PLUGIN_MANIFEST_BATCH_SIZE = 6;
+const SEMVER_RE =
+	/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$/;
+const NUMERIC_ID_RE = /^(?:0|[1-9]\d*)$/;
 
 const SECURITY_HEADERS: Record<string, string> = {
 	"X-Content-Type-Options": "nosniff",
@@ -115,7 +127,10 @@ function addSecurityHeaders(h: Headers) {
 function notFound(msg: string, cfId?: string) {
 	return new Response(JSON.stringify({ error: msg, cfRay: cfId }), {
 		status: 404,
-		headers: { "Content-Type": "application/json; charset=utf-8" },
+		headers: {
+			"Content-Type": "application/json; charset=utf-8",
+			"Cache-Control": "no-store",
+		},
 	});
 }
 
@@ -127,6 +142,7 @@ function methodNotAllowed(allow: string, includeCors = false): Response {
 	}
 	headers.set("Allow", allow);
 	headers.set("Content-Type", "application/json; charset=utf-8");
+	headers.set("Cache-Control", "no-store");
 	return new Response(JSON.stringify({ error: "Method not allowed" }), {
 		status: 405,
 		headers,
@@ -137,16 +153,209 @@ function maybeStripBodyForHead(req: Request, res: Response): Response {
 	if (req.method !== "HEAD" || res.body === null) {
 		return res;
 	}
-	res.body.cancel();
+	res.body.cancel().catch(() => {});
 	return new Response(null, { status: res.status, headers: res.headers });
 }
 
-function hasFileExtension(key: string): boolean {
+interface ParsedSemver {
+	raw: string;
+	major: bigint;
+	minor: bigint;
+	patch: bigint;
+	prerelease: Array<bigint | string>;
+}
+
+function parseSemver(version: string): ParsedSemver | null {
+	const match = SEMVER_RE.exec(version);
+	if (!match) return null;
+
+	const prerelease = match[4]
+		? match[4]
+				.split(".")
+				.map((id) => (NUMERIC_ID_RE.test(id) ? BigInt(id) : id))
+		: [];
+
+	return {
+		raw: version,
+		major: BigInt(match[1]),
+		minor: BigInt(match[2]),
+		patch: BigInt(match[3]),
+		prerelease,
+	};
+}
+
+function compareSemver(a: ParsedSemver, b: ParsedSemver): number {
+	if (a.major !== b.major) return a.major < b.major ? -1 : 1;
+	if (a.minor !== b.minor) return a.minor < b.minor ? -1 : 1;
+	if (a.patch !== b.patch) return a.patch < b.patch ? -1 : 1;
+
+	const aHasPre = a.prerelease.length > 0;
+	const bHasPre = b.prerelease.length > 0;
+	if (!aHasPre && !bHasPre) return 0;
+	// SemVer 2.0.0 §11.3: normal version has higher precedence than pre-release
+	if (!aHasPre) return 1;
+	if (!bHasPre) return -1;
+
+	const len = Math.min(a.prerelease.length, b.prerelease.length);
+	for (let i = 0; i < len; i++) {
+		const aId = a.prerelease[i];
+		const bId = b.prerelease[i];
+		if (aId === bId) continue;
+
+		const aIsNum = typeof aId === "bigint";
+		const bIsNum = typeof bId === "bigint";
+		if (aIsNum && bIsNum) {
+			return aId < bId ? -1 : 1;
+		}
+		// SemVer 2.0.0 §11.4.3: numeric identifiers always have lower precedence
+		if (aIsNum) return -1;
+		if (bIsNum) return 1;
+		// SemVer 2.0.0 §11.4.2: non-numeric identifiers compared in ASCII sort order
+		return aId < bId ? -1 : 1;
+	}
+
+	// SemVer 2.0.0 §11.4.4: larger set of pre-release fields has higher precedence
+	if (a.prerelease.length !== b.prerelease.length) {
+		return a.prerelease.length < b.prerelease.length ? -1 : 1;
+	}
+	return 0;
+}
+
+function compareSemverDesc(a: ParsedSemver, b: ParsedSemver): number {
+	const cmp = compareSemver(b, a);
+	if (cmp !== 0) return cmp;
+	// Deterministic tie-breaker for equal precedence (e.g., differing build metadata)
+	return a.raw < b.raw ? -1 : a.raw > b.raw ? 1 : 0;
+}
+
+function stripWeakPrefix(etag: string): string {
+	const trimmed = etag.trim();
+	return trimmed.startsWith("W/") ? trimmed.slice(2) : trimmed;
+}
+
+function splitIfNoneMatchTags(header: string): string[] {
+	const tags: string[] = [];
+	let current = "";
+	let inQuotes = false;
+
+	for (let i = 0; i < header.length; i++) {
+		const ch = header[i];
+		if (ch === '"') {
+			inQuotes = !inQuotes;
+			current += ch;
+		} else if (ch === "," && !inQuotes) {
+			const trimmed = current.trim();
+			if (trimmed.length > 0) {
+				tags.push(trimmed);
+			}
+			current = "";
+		} else {
+			current += ch;
+		}
+	}
+
+	const trimmed = current.trim();
+	if (trimmed.length > 0) {
+		tags.push(trimmed);
+	}
+	return tags;
+}
+
+function ifNoneMatchMatches(
+	header: string | null,
+	etag: string | null,
+): boolean {
+	if (!header || !etag) return false;
+	const trimmedHeader = header.trim();
+	if (!trimmedHeader) return false;
+	if (trimmedHeader === "*") return true;
+
+	const targetOpaque = stripWeakPrefix(etag);
+	if (!targetOpaque) return false;
+
+	for (const candidate of splitIfNoneMatchTags(trimmedHeader)) {
+		if (candidate === "*") return true;
+		if (stripWeakPrefix(candidate) === targetOpaque) {
+			return true;
+		}
+	}
+	return false;
+}
+
+interface R2ListingResult {
+	objects: R2Object[];
+	delimitedPrefixes: string[];
+	truncated: boolean;
+}
+
+async function listAllR2(
+	bucket: R2Bucket,
+	options: Omit<R2ListOptions, "cursor">,
+	maxPages = DEFAULT_R2_MAX_PAGES,
+): Promise<R2ListingResult> {
+	const objects: R2Object[] = [];
+	const prefixSet = new Set<string>();
+	let cursor: string | undefined;
+	let truncated = false;
+
+	for (let page = 0; page < maxPages; page++) {
+		const listing = await bucket.list(
+			cursor ? { ...options, cursor } : options,
+		);
+		objects.push(...listing.objects);
+		for (const p of listing.delimitedPrefixes) {
+			prefixSet.add(p);
+		}
+		if (!listing.truncated) {
+			truncated = false;
+			break;
+		}
+		truncated = true;
+		if (!listing.cursor) {
+			break;
+		}
+		cursor = listing.cursor;
+	}
+
+	return {
+		objects,
+		delimitedPrefixes: Array.from(prefixSet),
+		truncated,
+	};
+}
+
+function isLikelyFilePath(key: string): boolean {
 	const lastSlash = key.lastIndexOf("/");
 	const segment = lastSlash >= 0 ? key.slice(lastSlash + 1) : key;
+
+	// Known extensionless APT/repository metadata files should not trigger
+	// directory-redirect R2 list probes on 404.
+	if (KNOWN_EXTENSIONLESS_FILES.has(segment)) {
+		return true;
+	}
+
+	// Direct children of plugins/ (e.g. plugins/com.example.plugin or
+	// plugins/yams.pdf) are dotted plugin directories, not files.
+	if (
+		key.startsWith("plugins/") &&
+		key.indexOf("/", "plugins/".length) === -1
+	) {
+		return false;
+	}
+
+	// Avoid false-positive skips on SemVer and dotted nightly/prerelease
+	// version directories (e.g. 1.0.0-alpha.beta, 0.11.0-dev.5.g3a4b5c6, 1.0.0.rc1).
+	const semverCandidate = segment.startsWith("v") ? segment.slice(1) : segment;
+	if (
+		parseSemver(semverCandidate) !== null ||
+		DOTTED_PRERELEASE_DIR_RE.test(segment)
+	) {
+		return false;
+	}
+
 	// Match a file-like extension starting with a letter (e.g. .deb, .rpm, .xml,
-	// .gz, .json, .zst, .sig, .asc, .key) so version directories like "0.1.0"
-	// can still redirect to a trailing slash.
+	// .gz, .json, .zst, .sig, .asc, .key) so numeric version directories like
+	// "0.1.0" can still redirect to a trailing slash.
 	return FILE_EXTENSION_RE.test(segment);
 }
 
@@ -193,12 +402,12 @@ async function serveObjectOrDirectory(
 		const cached = await cache.match(cacheRequest);
 		if (cached) {
 			const cachedEtag = cached.headers.get("ETag");
-			if (cachedEtag && req.headers.get("If-None-Match") === cachedEtag) {
-				cached.body?.cancel();
+			if (ifNoneMatchMatches(req.headers.get("If-None-Match"), cachedEtag)) {
+				cached.body?.cancel().catch(() => {});
 				return new Response(null, { status: 304, headers: cached.headers });
 			}
 			if (isHead) {
-				cached.body?.cancel();
+				cached.body?.cancel().catch(() => {});
 				return new Response(null, {
 					status: cached.status,
 					headers: cached.headers,
@@ -215,15 +424,14 @@ async function serveObjectOrDirectory(
 
 	// If object not found, check if this should be a directory redirect
 	if (!obj) {
-		if (!hasFileExtension(key)) {
-			// Try listing with this prefix to see if it's a directory
+		if (!isLikelyFilePath(key)) {
+			// Pure existence check: omit delimiter so R2 stops at the first matching key
 			const listing = await env.REPO_BUCKET.list({
 				prefix: key.endsWith("/") ? key : key + "/",
-				delimiter: "/",
 				limit: 1,
 			});
 
-			if (listing.objects.length > 0 || listing.delimitedPrefixes.length > 0) {
+			if (listing.objects.length > 0) {
 				// This is a directory, redirect to add trailing slash
 				return new Response(null, {
 					status: 301,
@@ -258,11 +466,10 @@ async function serveObjectOrDirectory(
 	if (obj.size !== undefined) {
 		headers.set("Content-Length", String(obj.size));
 	}
-	const ifNone = req.headers.get("If-None-Match");
-	if (ifNone && ifNone === etag) {
+	if (ifNoneMatchMatches(req.headers.get("If-None-Match"), etag)) {
 		// Must cancel the body to avoid resource leak
 		if (hasReadableBody(obj)) {
-			obj.body?.cancel?.();
+			obj.body?.cancel?.().catch(() => {});
 		}
 		return new Response(null, { status: 304, headers });
 	}
@@ -392,6 +599,13 @@ function immutableCacheRequest(
 	return new Request(url.toString(), { method: "GET" });
 }
 
+function pluginListCacheRequest(req: Request): Request {
+	const url = new URL(req.url);
+	url.pathname = "/__yams_plugin_cache/v1/plugins";
+	url.search = "";
+	return new Request(url.toString(), { method: "GET" });
+}
+
 function escapeHtml(unsafe: string): string {
 	return unsafe
 		.replace(/&/g, "&amp;")
@@ -419,43 +633,59 @@ async function listDirectory(
 	// Ensure prefix doesn't start with /
 	const normalizedPrefix = normalizePath(prefix);
 
-	// List objects with delimiter to get "directory-like" structure
-	const listing = await env.REPO_BUCKET.list({
+	if (isHead) {
+		// Pure existence check: omit delimiter so R2 stops at the first matching key
+		const listing = await env.REPO_BUCKET.list({
+			prefix: normalizedPrefix,
+			limit: 1,
+		});
+
+		if (listing.objects.length === 0) {
+			return notFound("directory not found");
+		}
+
+		const headers = new Headers();
+		addSecurityHeaders(headers);
+		headers.set("Vary", "Accept");
+		headers.set("Cache-Control", MUTABLE_CACHE_CONTROL);
+		headers.set(
+			"Content-Type",
+			acceptJson
+				? "application/json; charset=utf-8"
+				: "text/html; charset=utf-8",
+		);
+		return new Response(null, { status: 200, headers });
+	}
+
+	// List objects with delimiter across pages (bounded) to get "directory-like" structure
+	const listing = await listAllR2(env.REPO_BUCKET, {
 		prefix: normalizedPrefix,
 		delimiter: "/",
-		...(isHead ? { limit: 1 } : {}),
 	});
 
 	if (listing.objects.length === 0 && listing.delimitedPrefixes.length === 0) {
 		return notFound("directory not found");
 	}
 
-	if (isHead) {
-		const headers = new Headers();
-		addSecurityHeaders(headers);
-		if (acceptJson) {
-			headers.set("Content-Type", "application/json; charset=utf-8");
-		} else {
-			headers.set("Content-Type", "text/html; charset=utf-8");
-			headers.set("Cache-Control", MUTABLE_CACHE_CONTROL);
-		}
-		return new Response(null, { status: 200, headers });
-	}
+	// Extract just the filenames/dirnames from the full keys, filtering out
+	// zero-length folder marker objects (key === normalizedPrefix).
+	const files = listing.objects
+		.map((obj) => ({
+			name: obj.key.substring(normalizedPrefix.length),
+			size: obj.size,
+			modified: obj.uploaded,
+			isDir: false,
+		}))
+		.filter((entry) => entry.name.length > 0);
 
-	// Extract just the filenames/dirnames from the full keys
-	const files = listing.objects.map((obj) => ({
-		name: obj.key.substring(normalizedPrefix.length),
-		size: obj.size,
-		modified: obj.uploaded,
-		isDir: false,
-	}));
-
-	const dirs = listing.delimitedPrefixes.map((prefix) => ({
-		name: prefix.substring(normalizedPrefix.length),
-		size: 0,
-		modified: new Date(),
-		isDir: true,
-	}));
+	const dirs = listing.delimitedPrefixes
+		.map((prefix) => ({
+			name: prefix.substring(normalizedPrefix.length),
+			size: 0,
+			modified: new Date(),
+			isDir: true,
+		}))
+		.filter((entry) => entry.name.length > 0);
 
 	// Sort: directories first, then files (alphabetically)
 	const allEntries = [
@@ -465,6 +695,8 @@ async function listDirectory(
 
 	const headers = new Headers();
 	addSecurityHeaders(headers);
+	headers.set("Vary", "Accept");
+	headers.set("Cache-Control", MUTABLE_CACHE_CONTROL);
 
 	// Content negotiation
 	if (acceptJson) {
@@ -547,7 +779,6 @@ async function listDirectory(
 </html>`;
 
 	headers.set("Content-Type", "text/html; charset=utf-8");
-	headers.set("Cache-Control", MUTABLE_CACHE_CONTROL);
 	return new Response(html, { headers });
 }
 
@@ -583,7 +814,16 @@ function shouldRateLimit(path: string): boolean {
 	);
 }
 
-function rateLimitExceeded(): Response {
+function rateLimitExceeded(includeCors = false): Response {
+	const headers = new Headers({
+		"Content-Type": "application/json; charset=utf-8",
+		"Retry-After": "60",
+		"Cache-Control": "no-store",
+	});
+	addSecurityHeaders(headers);
+	if (includeCors) {
+		addCorsHeaders(headers);
+	}
 	return new Response(
 		JSON.stringify({
 			error: "Rate limit exceeded",
@@ -592,10 +832,7 @@ function rateLimitExceeded(): Response {
 		}),
 		{
 			status: 429,
-			headers: {
-				"Content-Type": "application/json; charset=utf-8",
-				"Retry-After": "60",
-			},
+			headers,
 		},
 	);
 }
@@ -609,12 +846,14 @@ function addCorsHeaders(headers: Headers): void {
 	headers.set("Access-Control-Allow-Headers", "Content-Type");
 }
 
+type ParseManifestResult =
+	| { ok: true; manifest: Record<string, unknown> }
+	| { ok: false; error: string; detail?: string };
+
 function parsePluginManifest(
 	manifestText: string,
 	manifestKey: string,
-):
-	| { ok: true; manifest: Record<string, unknown> }
-	| { ok: false; response: Response } {
+): ParseManifestResult {
 	try {
 		const parsed = JSON.parse(manifestText) as unknown;
 		if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
@@ -622,70 +861,139 @@ function parsePluginManifest(
 		}
 		return {
 			ok: false,
-			response: jsonResponse(
-				{ error: `Plugin manifest '${manifestKey}' is not a JSON object` },
-				502,
-				60,
-			),
+			error: `Plugin manifest '${manifestKey}' is not a JSON object`,
 		};
 	} catch (error) {
 		return {
 			ok: false,
-			response: jsonResponse(
-				{
-					error: `Plugin manifest '${manifestKey}' is invalid JSON`,
-					detail: String(error),
-				},
-				502,
-				60,
-			),
+			error: `Plugin manifest '${manifestKey}' is invalid JSON`,
+			detail: String(error),
 		};
 	}
+}
+
+function invalidManifestResponse(
+	parsed: Extract<ParseManifestResult, { ok: false }>,
+): Response {
+	return jsonResponse(
+		parsed.detail
+			? { error: parsed.error, detail: parsed.detail }
+			: { error: parsed.error },
+		502,
+	);
 }
 
 function jsonResponse(
 	data: unknown,
 	status = 200,
-	cacheMaxAge = 300,
+	cacheMaxAge?: number,
 ): Response {
 	const headers = new Headers();
 	addSecurityHeaders(headers);
 	addCorsHeaders(headers);
 	headers.set("Content-Type", "application/json; charset=utf-8");
-	headers.set("Cache-Control", `public, max-age=${cacheMaxAge}`);
+	if (status >= 400) {
+		headers.set(
+			"Cache-Control",
+			cacheMaxAge !== undefined && cacheMaxAge > 0
+				? `public, max-age=${cacheMaxAge}`
+				: "no-store",
+		);
+	} else {
+		const maxAge = cacheMaxAge ?? 300;
+		headers.set("Cache-Control", `public, max-age=${maxAge}`);
+	}
 	return new Response(JSON.stringify(data, null, 2), { status, headers });
 }
 
-async function handlePluginApiList(env: Env): Promise<Response> {
-	// List all plugins by finding manifest.json files in plugins/*
-	const listing = await env.REPO_BUCKET.list({
+async function handlePluginApiList(
+	env: Env,
+	req: Request,
+	ctx: ExecutionContext,
+): Promise<Response> {
+	const cache = repositoryCache(env);
+	const cacheRequest = cache ? pluginListCacheRequest(req) : undefined;
+	if (cache && cacheRequest) {
+		const cached = await cache.match(cacheRequest);
+		if (cached) {
+			return cached;
+		}
+	}
+
+	// List all plugins across pages (bounded) by finding manifest.json files in plugins/*
+	const listing = await listAllR2(env.REPO_BUCKET, {
 		prefix: "plugins/",
 		delimiter: "/",
 	});
 
-	const plugins: unknown[] = [];
+	const pluginNames = listing.delimitedPrefixes
+		.map((prefix) => prefix.slice("plugins/".length).replace(/\/$/, ""))
+		.filter((name) => name.length > 0 && !name.includes("/"));
 
-	for (const prefix of listing.delimitedPrefixes) {
-		const pluginName = prefix.replace("plugins/", "").replace("/", "");
-		const manifestKey = `plugins/${pluginName}/manifest.json`;
-		const manifestObj = await env.REPO_BUCKET.get(manifestKey);
+	const plugins: Array<{
+		name: unknown;
+		version: unknown;
+		description: unknown;
+		downloads: number;
+	}> = [];
 
-		if (manifestObj) {
-			const manifestText = await manifestObj.text();
-			const parsed = parsePluginManifest(manifestText, manifestKey);
-			if (!parsed.ok) return parsed.response;
-			const { manifest } = parsed;
-			plugins.push({
-				name: manifest.name,
-				version: manifest.version,
-				description: manifest.description,
-				downloads:
-					typeof manifest.downloads === "number" ? manifest.downloads : 0,
-			});
+	// Fetch manifests with bounded concurrency; skip individual missing/malformed manifests
+	for (let i = 0; i < pluginNames.length; i += PLUGIN_MANIFEST_BATCH_SIZE) {
+		const batch = pluginNames.slice(i, i + PLUGIN_MANIFEST_BATCH_SIZE);
+		const batchResults = await Promise.all(
+			batch.map(async (pluginName) => {
+				const manifestKey = `plugins/${pluginName}/manifest.json`;
+				try {
+					const manifestObj = await env.REPO_BUCKET.get(manifestKey);
+					if (!manifestObj) {
+						console.warn(
+							`Skipping plugin '${pluginName}': missing ${manifestKey}`,
+						);
+						return null;
+					}
+					const manifestText = await manifestObj.text();
+					const parsed = parsePluginManifest(manifestText, manifestKey);
+					if (!parsed.ok) {
+						console.warn(
+							`Skipping plugin '${pluginName}': ${parsed.error}`,
+							parsed.detail ?? "",
+						);
+						return null;
+					}
+					const { manifest } = parsed;
+					return {
+						name: manifest.name,
+						version: manifest.version,
+						description: manifest.description,
+						downloads:
+							typeof manifest.downloads === "number" ? manifest.downloads : 0,
+					};
+				} catch (error) {
+					console.warn(
+						`Skipping plugin '${pluginName}': failed to load ${manifestKey}:`,
+						error,
+					);
+					return null;
+				}
+			}),
+		);
+
+		for (const plugin of batchResults) {
+			if (plugin) {
+				plugins.push(plugin);
+			}
 		}
 	}
 
-	return jsonResponse({ plugins }, 200, 60);
+	const response = jsonResponse({ plugins }, 200, 60);
+	if (cache && cacheRequest) {
+		ctx.waitUntil(
+			cache.put(cacheRequest, response.clone()).catch((error: unknown) => {
+				console.warn("Plugin list cache put failed:", error);
+			}),
+		);
+	}
+	return response;
 }
 
 async function handlePluginApiGet(
@@ -701,28 +1009,44 @@ async function handlePluginApiGet(
 
 	const manifestText = await manifestObj.text();
 	const parsed = parsePluginManifest(manifestText, manifestKey);
-	if (!parsed.ok) return parsed.response;
+	if (!parsed.ok) return invalidManifestResponse(parsed);
 	return jsonResponse(parsed.manifest, 200, 3600); // Cache 1 hour
+}
+
+async function listPluginSemverVersions(
+	env: Env,
+	pluginName: string,
+): Promise<string[]> {
+	const basePrefix = `plugins/${pluginName}/`;
+	const listing = await listAllR2(env.REPO_BUCKET, {
+		prefix: basePrefix,
+		delimiter: "/",
+	});
+
+	const parsedVersions: ParsedSemver[] = [];
+	for (const prefix of listing.delimitedPrefixes) {
+		if (!prefix.startsWith(basePrefix) || !prefix.endsWith("/")) {
+			continue;
+		}
+		const dirName = prefix.slice(basePrefix.length, -1);
+		if (!dirName || dirName.includes("/")) {
+			continue;
+		}
+		const parsed = parseSemver(dirName);
+		if (parsed) {
+			parsedVersions.push(parsed);
+		}
+	}
+
+	parsedVersions.sort(compareSemverDesc);
+	return parsedVersions.map((v) => v.raw);
 }
 
 async function handlePluginApiVersions(
 	env: Env,
 	pluginName: string,
 ): Promise<Response> {
-	// List all version directories for this plugin
-	const listing = await env.REPO_BUCKET.list({
-		prefix: `plugins/${pluginName}/`,
-		delimiter: "/",
-	});
-
-	const versions: string[] = [];
-
-	for (const prefix of listing.delimitedPrefixes) {
-		const versionMatch = prefix.match(/plugins\/[^/]+\/([^/]+)\//);
-		if (versionMatch && versionMatch[1] !== "manifest.json") {
-			versions.push(versionMatch[1]);
-		}
-	}
+	const versions = await listPluginSemverVersions(env, pluginName);
 
 	if (versions.length === 0) {
 		return jsonResponse(
@@ -731,9 +1055,6 @@ async function handlePluginApiVersions(
 		);
 	}
 
-	// Sort versions descending (semver-like)
-	versions.sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
-
 	return jsonResponse({ versions }, 200, 300);
 }
 
@@ -741,6 +1062,7 @@ async function handlePluginApiVersion(
 	env: Env,
 	pluginName: string,
 	version: string,
+	cacheMaxAge = 86400,
 ): Promise<Response> {
 	const manifestKey = `plugins/${pluginName}/${version}/manifest.json`;
 	const manifestObj = await env.REPO_BUCKET.get(manifestKey);
@@ -754,36 +1076,30 @@ async function handlePluginApiVersion(
 
 	const manifestText = await manifestObj.text();
 	const parsed = parsePluginManifest(manifestText, manifestKey);
-	if (!parsed.ok) return parsed.response;
-	return jsonResponse(parsed.manifest, 200, 86400); // Cache 24 hours (immutable version)
+	if (!parsed.ok) return invalidManifestResponse(parsed);
+	return jsonResponse(parsed.manifest, 200, cacheMaxAge);
 }
 
 async function handlePluginApiLatest(
 	env: Env,
 	pluginName: string,
 ): Promise<Response> {
-	// Get versions and return latest
-	const listing = await env.REPO_BUCKET.list({
-		prefix: `plugins/${pluginName}/`,
-		delimiter: "/",
-	});
-
-	const versions: string[] = [];
-	for (const prefix of listing.delimitedPrefixes) {
-		const versionMatch = prefix.match(/plugins\/[^/]+\/([^/]+)\//);
-		if (versionMatch && versionMatch[1] !== "manifest.json") {
-			versions.push(versionMatch[1]);
-		}
-	}
+	const versions = await listPluginSemverVersions(env, pluginName);
 
 	if (versions.length === 0) {
 		return jsonResponse({ error: `Plugin '${pluginName}' not found` }, 404);
 	}
 
-	versions.sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
-	const latestVersion = versions[0];
+	// Skip incomplete version folders whose manifest.json is missing
+	for (const version of versions) {
+		const response = await handlePluginApiVersion(env, pluginName, version, 60);
+		if (response.status !== 404) {
+			return response;
+		}
+		response.body?.cancel().catch(() => {});
+	}
 
-	return handlePluginApiVersion(env, pluginName, latestVersion);
+	return jsonResponse({ error: `Plugin '${pluginName}' not found` }, 404);
 }
 
 type ReadBodyResult =
@@ -825,7 +1141,7 @@ async function readBoundedTextBody(
 			if (!value) continue;
 			totalBytes += value.byteLength;
 			if (totalBytes > maxBytes) {
-				await reader.cancel();
+				await reader.cancel().catch(() => {});
 				return {
 					ok: false,
 					status: 413,
@@ -859,14 +1175,14 @@ function isValidInstallField(value: unknown): value is string {
 async function handlePluginApiInstall(req: Request): Promise<Response> {
 	const readResult = await readBoundedTextBody(req, MAX_INSTALL_BODY_BYTES);
 	if (!readResult.ok) {
-		return jsonResponse({ error: readResult.error }, readResult.status, 0);
+		return jsonResponse({ error: readResult.error }, readResult.status);
 	}
 
 	let parsed: unknown;
 	try {
 		parsed = JSON.parse(readResult.text) as unknown;
 	} catch {
-		return jsonResponse({ error: "Invalid JSON body" }, 400, 0);
+		return jsonResponse({ error: "Invalid JSON body" }, 400);
 	}
 
 	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
@@ -876,7 +1192,6 @@ async function handlePluginApiInstall(req: Request): Promise<Response> {
 					"Invalid request body. Required: version, platform, yams_version",
 			},
 			400,
-			0,
 		);
 	}
 
@@ -892,7 +1207,6 @@ async function handlePluginApiInstall(req: Request): Promise<Response> {
 					"Invalid request body. Required non-empty strings (max 128 chars): version, platform, yams_version",
 			},
 			400,
-			0,
 		);
 	}
 
@@ -903,6 +1217,7 @@ async function handlePluginApiInstall(req: Request): Promise<Response> {
 async function handlePluginApi(
 	env: Env,
 	req: Request,
+	ctx: ExecutionContext,
 	pathParts: string[],
 ): Promise<Response> {
 	// Handle OPTIONS preflight
@@ -918,7 +1233,7 @@ async function handlePluginApi(
 		if (req.method !== "GET" && req.method !== "HEAD") {
 			return methodNotAllowed("GET, HEAD", true);
 		}
-		return handlePluginApiList(env);
+		return handlePluginApiList(env, req, ctx);
 	}
 
 	if (pathParts.length > 2) {
@@ -983,13 +1298,14 @@ async function handleRequest(
 	const path = url.pathname;
 	const repositoryPath = rawPathname(req.url);
 
-	// Apply rate limiting for R2-backed repository, plugin, and API endpoints
-	if (shouldRateLimit(path) && env.RATE_LIMITER) {
+	// Apply rate limiting for R2-backed repository, plugin, and API endpoints.
+	// Skip OPTIONS preflight requests so browser CORS negotiation is not blocked.
+	if (req.method !== "OPTIONS" && shouldRateLimit(path) && env.RATE_LIMITER) {
 		try {
 			const clientIp = req.headers.get("CF-Connecting-IP") || "unknown";
 			const { success } = await env.RATE_LIMITER.limit({ key: clientIp });
 			if (!success) {
-				return rateLimitExceeded();
+				return rateLimitExceeded(hasPathBoundary(path, "/api"));
 			}
 		} catch (e) {
 			// Rate limiter binding may not be configured; allow request through
@@ -1046,7 +1362,7 @@ async function handleRequest(
 		const suffix = path.slice("/api/v1/plugins".length);
 		const apiPath = suffix.startsWith("/") ? suffix.slice(1) : suffix;
 		const pathParts = apiPath.length > 0 ? apiPath.split("/") : [];
-		return handlePluginApi(env, req, pathParts);
+		return handlePluginApi(env, req, ctx, pathParts);
 	}
 
 	// Plugin repo paths (file downloads)

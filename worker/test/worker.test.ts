@@ -284,6 +284,112 @@ describe("YAMS Repository Worker", () => {
 			const body = (await res.json()) as JsonObject;
 			expect(body.version).toBe("1.0.0");
 		});
+
+		it("supports RFC 9110 wildcard, comma lists, and weak ETag comparison on direct R2 responses", async () => {
+			const bucket = getMockBucket(env);
+			bucket.set("latest.json", '{"version":"1.0.0"}', '"abc123"');
+			bucket.set("gpg.key", "KEY", 'W/"weak-key"');
+			bucket.set("aptrepo/dists/stable/Release", "rel", '"a,b"');
+
+			// Wildcard *
+			const starRes = await worker.fetch(
+				createMockRequest("https://repo.yams.dev/latest.json", {
+					headers: { "If-None-Match": "*" },
+				}),
+				env,
+				ctx,
+			);
+			expect(starRes.status).toBe(304);
+
+			// Weak client ETag matches strong origin ETag
+			const weakClientRes = await worker.fetch(
+				createMockRequest("https://repo.yams.dev/latest.json", {
+					headers: { "If-None-Match": 'W/"abc123"' },
+				}),
+				env,
+				ctx,
+			);
+			expect(weakClientRes.status).toBe(304);
+
+			// Strong client ETag matches weak origin ETag
+			const strongClientRes = await worker.fetch(
+				createMockRequest("https://repo.yams.dev/gpg.key", {
+					headers: { "If-None-Match": '"weak-key"' },
+				}),
+				env,
+				ctx,
+			);
+			expect(strongClientRes.status).toBe(304);
+
+			// Comma-separated list with weak and strong tags
+			const listRes = await worker.fetch(
+				createMockRequest("https://repo.yams.dev/latest.json", {
+					headers: { "If-None-Match": '"other", W/"abc123", "third"' },
+				}),
+				env,
+				ctx,
+			);
+			expect(listRes.status).toBe(304);
+
+			// Quoted ETag containing an embedded comma
+			const commaEtagRes = await worker.fetch(
+				createMockRequest("https://repo.yams.dev/aptrepo/dists/stable/Release", {
+					headers: { "If-None-Match": '"x", "a,b", "y"' },
+				}),
+				env,
+				ctx,
+			);
+			expect(commaEtagRes.status).toBe(304);
+
+			// Case-sensitive W/ indicator per RFC 9110 §8.8.3 (lowercase w/ does not match)
+			const lowerWeakRes = await worker.fetch(
+				createMockRequest("https://repo.yams.dev/latest.json", {
+					headers: { "If-None-Match": 'w/"abc123"' },
+				}),
+				env,
+				ctx,
+			);
+			expect(lowerWeakRes.status).toBe(200);
+		});
+
+		it("supports RFC 9110 If-None-Match on cached immutable responses", async () => {
+			const bucket = getMockBucket(env);
+			bucket.set("aptrepo/pool/yams.deb", "deb-bytes", '"deb-etag-1"');
+			const cache = new RecordingCache();
+			(env as Env & { REPOSITORY_CACHE: Cache }).REPOSITORY_CACHE =
+				cache as unknown as Cache;
+
+			// Warm cache
+			const warm = await worker.fetch(
+				createMockRequest("https://repo.yams.dev/aptrepo/pool/yams.deb"),
+				env,
+				ctx,
+			);
+			await ctx.flush();
+			expect(warm.status).toBe(200);
+			expect(await warm.text()).toBe("deb-bytes");
+
+			const getSpy = vi.spyOn(bucket, "get");
+
+			for (const header of [
+				"*",
+				'W/"deb-etag-1"',
+				'"other", W/"deb-etag-1"',
+			]) {
+				const res = await worker.fetch(
+					createMockRequest("https://repo.yams.dev/aptrepo/pool/yams.deb", {
+						headers: { "If-None-Match": header },
+					}),
+					env,
+					ctx,
+				);
+				expect(res.status, header).toBe(304);
+				expect(res.headers.get("ETag"), header).toBe('"deb-etag-1"');
+				expect(await res.text(), header).toBe("");
+			}
+
+			expect(getSpy).not.toHaveBeenCalled();
+		});
 	});
 
 	describe("Error handling", () => {
@@ -635,7 +741,7 @@ describe("YAMS Repository Worker", () => {
 	});
 
 	describe("R2 list amplification protection on file-like 404s", () => {
-		it("skips REPO_BUCKET.list() when missing path has a file extension", async () => {
+		it("skips REPO_BUCKET.list() for file extensions and known extensionless APT metadata", async () => {
 			const bucket = getMockBucket(env);
 			const listSpy = vi.spyOn(bucket, "list");
 
@@ -649,6 +755,10 @@ describe("YAMS Repository Worker", () => {
 				"/archrepo/missing.pkg.tar.zst",
 				"/archrepo/yams.db.sig",
 				"/aptrepo/dists/stable/Release.asc",
+				"/aptrepo/dists/stable/InRelease",
+				"/aptrepo/dists/stable/Release",
+				"/aptrepo/dists/stable/main/binary-amd64/Packages",
+				"/aptrepo/dists/stable/main/source/Sources",
 			];
 
 			for (const path of missingFiles) {
@@ -663,28 +773,49 @@ describe("YAMS Repository Worker", () => {
 			expect(listSpy).not.toHaveBeenCalled();
 		});
 
-		it("still redirects extensionless and version directories without trailing slash", async () => {
+		it("still redirects extensionless, dotted prerelease/nightly, and dotted plugin directories without trailing slash", async () => {
 			const bucket = getMockBucket(env);
 			bucket.set("aptrepo/dists/stable/Release", "release");
 			bucket.set("plugins/yams_ghidra/0.1.0/plugin.tar.gz", "plugin");
+			bucket.set(
+				"plugins/yams_ghidra/0.11.0-dev.12.g3a4b5c6/plugin.tar.gz",
+				"nightly",
+			);
+			bucket.set("plugins/yams_ghidra/0.11.0.gdeadbeef/plugin.tar.gz", "git");
+			bucket.set("plugins/yams_ghidra/1.0.0.rc1/plugin.tar.gz", "rc");
+			bucket.set("plugins/yams_ghidra/1.0.0-alpha.beta/plugin.tar.gz", "pre");
+			bucket.set("plugins/com.example.plugin/1.0.0/manifest.json", "{}");
+			bucket.set("plugins/yams.pdf/1.0.0/manifest.json", "{}");
 
-			const dirRes = await worker.fetch(
-				createMockRequest("https://repo.yams.dev/aptrepo/dists/stable"),
-				env,
-				ctx,
-			);
-			expect(dirRes.status).toBe(301);
-			expect(dirRes.headers.get("Location")).toBe("/aptrepo/dists/stable/");
+			const listSpy = vi.spyOn(bucket, "list");
 
-			const versionDirRes = await worker.fetch(
-				createMockRequest("https://repo.yams.dev/plugins/yams_ghidra/0.1.0"),
-				env,
-				ctx,
-			);
-			expect(versionDirRes.status).toBe(301);
-			expect(versionDirRes.headers.get("Location")).toBe(
-				"/plugins/yams_ghidra/0.1.0/",
-			);
+			const dirPaths = [
+				"/aptrepo/dists/stable",
+				"/plugins/yams_ghidra/0.1.0",
+				"/plugins/yams_ghidra/0.11.0-dev.12.g3a4b5c6",
+				"/plugins/yams_ghidra/0.11.0.gdeadbeef",
+				"/plugins/yams_ghidra/1.0.0.rc1",
+				"/plugins/yams_ghidra/1.0.0-alpha.beta",
+				"/plugins/com.example.plugin",
+				"/plugins/yams.pdf",
+			];
+
+			for (const path of dirPaths) {
+				const res = await worker.fetch(
+					createMockRequest(`https://repo.yams.dev${path}`),
+					env,
+					ctx,
+				);
+				expect(res.status, path).toBe(301);
+				expect(res.headers.get("Location"), path).toBe(`${path}/`);
+			}
+
+			// Pure existence probes should pass limit: 1 without delimiter
+			expect(listSpy).toHaveBeenCalledTimes(dirPaths.length);
+			for (const call of listSpy.mock.calls) {
+				expect(call[0]?.limit).toBe(1);
+				expect(call[0]?.delimiter).toBeUndefined();
+			}
 		});
 	});
 

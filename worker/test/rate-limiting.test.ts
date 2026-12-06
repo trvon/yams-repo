@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import worker from '../src/worker';
 import { createMockEnv, createMockRequest, MockExecutionContext, getMockBucket, getMockRateLimiter } from './mocks';
 import type { Env } from '../src/worker';
@@ -91,7 +91,7 @@ describe('Rate Limiting', () => {
       expect(res.status).toBe(429);
     });
 
-    it('should rate limit /api/* endpoints', async () => {
+    it('should rate limit /api/* endpoints with CORS headers on 429', async () => {
       getMockRateLimiter(env).setExceeded('192.168.2.2');
 
       const req = createMockRequest('https://repo.yams.dev/api/v1/plugins', {
@@ -100,6 +100,45 @@ describe('Rate Limiting', () => {
       const res = await worker.fetch(req, env, ctx);
 
       expect(res.status).toBe(429);
+      expect(res.headers.get('Retry-After')).toBe('60');
+      expect(res.headers.get('Cache-Control')).toBe('no-store');
+      expect(res.headers.get('Access-Control-Allow-Origin')).toBe(
+        'https://repo.yamsmemory.ai',
+      );
+      expect(res.headers.get('Vary')).toBe('Origin');
+      expect(res.headers.get('Access-Control-Allow-Methods')).toContain('GET');
+    });
+
+    it('should skip rate limiting on OPTIONS preflight requests', async () => {
+      const rateLimiter = getMockRateLimiter(env);
+      rateLimiter.setExceeded('192.168.2.3');
+      const limitSpy = vi.spyOn(rateLimiter, 'limit');
+
+      const req = createMockRequest('https://repo.yams.dev/api/v1/plugins/yams_ghidra', {
+        method: 'OPTIONS',
+        headers: { 'CF-Connecting-IP': '192.168.2.3' },
+      });
+      const res = await worker.fetch(req, env, ctx);
+
+      expect(res.status).toBe(204);
+      expect(res.headers.get('Access-Control-Allow-Origin')).toBe(
+        'https://repo.yamsmemory.ai',
+      );
+      expect(limitSpy).not.toHaveBeenCalled();
+    });
+
+    it('should not include CORS headers on 429 for non-API routes', async () => {
+      getMockBucket(env).set('aptrepo/yams_1.0.0_amd64.deb', new ArrayBuffer(128));
+      getMockRateLimiter(env).setExceeded('192.168.2.4');
+
+      const req = createMockRequest('https://repo.yams.dev/aptrepo/yams_1.0.0_amd64.deb', {
+        headers: { 'CF-Connecting-IP': '192.168.2.4' },
+      });
+      const res = await worker.fetch(req, env, ctx);
+
+      expect(res.status).toBe(429);
+      expect(res.headers.get('Cache-Control')).toBe('no-store');
+      expect(res.headers.get('Access-Control-Allow-Origin')).toBeNull();
     });
   });
 
