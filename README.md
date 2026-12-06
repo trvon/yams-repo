@@ -271,7 +271,9 @@ Worker config in `worker/wrangler.toml` expects:
 - `YUM_PREFIX=yumrepo`
 - `ARCH_PREFIX=archrepo`
 - `LATEST_MANIFEST=latest.json`
-- `CORS_ALLOWED_ORIGINS=...` for allowed web origins
+- `[[r2_buckets]]` binding `REPO_BUCKET` and optional `[[ratelimits]]` binding `RATE_LIMITER`
+
+Plugin Registry API CORS is locked to `https://repo.yamsmemory.ai`.
 
 ## License
 

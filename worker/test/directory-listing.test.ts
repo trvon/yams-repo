@@ -126,7 +126,7 @@ describe('Directory Listing', () => {
   });
 
   describe('HTML generation', () => {
-    it('should include security headers', async () => {
+    it('should include security headers and CSP on HTML directory listings', async () => {
       getMockBucket(env).set('aptrepo/test.txt', 'test');
 
       const req = createMockRequest('https://repo.yams.dev/aptrepo/');
@@ -134,10 +134,38 @@ describe('Directory Listing', () => {
 
       expect(res.headers.get('X-Content-Type-Options')).toBe('nosniff');
       expect(res.headers.get('X-Frame-Options')).toBe('DENY');
+      expect(res.headers.get('Content-Security-Policy')).toBe(
+        "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'",
+      );
+
+      // HEAD HTML listing should match CSP header
+      const headRes = await worker.fetch(
+        createMockRequest('https://repo.yams.dev/aptrepo/', { method: 'HEAD' }),
+        env,
+        ctx,
+      );
+      expect(headRes.status).toBe(200);
+      expect(headRes.headers.get('Content-Security-Policy')).toBe(
+        "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'",
+      );
+
+      // JSON directory listing should not attach HTML CSP
+      const jsonRes = await worker.fetch(
+        createMockRequest('https://repo.yams.dev/aptrepo/', {
+          headers: { Accept: 'application/json' },
+        }),
+        env,
+        ctx,
+      );
+      expect(jsonRes.status).toBe(200);
+      expect(jsonRes.headers.get('Content-Security-Policy')).toBeNull();
     });
 
-    it('should escape HTML in filenames', async () => {
-      getMockBucket(env).set('aptrepo/<script>alert(1)</script>.txt', 'test');
+    it('should escape HTML in filenames and URL-encode special characters in entry and breadcrumb hrefs', async () => {
+      const bucket = getMockBucket(env);
+      bucket.set('aptrepo/<script>alert(1)</script>.txt', 'test');
+      bucket.set('aptrepo/file #1?a=b&c="d"\'e.txt', 'test');
+      bucket.set("aptrepo/sub dir's #1/nested.txt", 'test');
 
       const req = createMockRequest('https://repo.yams.dev/aptrepo/');
       const res = await worker.fetch(req, env, ctx);
@@ -145,6 +173,24 @@ describe('Directory Listing', () => {
       const html = await res.text();
       expect(html).not.toContain('<script>alert(1)</script>');
       expect(html).toContain('&lt;script&gt;');
+      expect(html).toContain(
+        'href="file%20%231%3Fa%3Db%26c%3D%22d%22&#039;e.txt"',
+      );
+      expect(html).toContain('href="sub%20dir&#039;s%20%231/"');
+
+      // Breadcrumbs with special characters in raw path segments
+      bucket.set('aptrepo/a"b\'c/file.txt', 'test');
+      const rawReq = createMockRequest('https://repo.yams.dev/');
+      Object.defineProperty(rawReq, 'url', {
+        value: 'https://repo.yams.dev/aptrepo/a"b\'c/',
+      });
+      const crumbRes = await worker.fetch(rawReq, env, ctx);
+      expect(crumbRes.status).toBe(200);
+      const crumbHtml = await crumbRes.text();
+      expect(crumbHtml).toContain(
+        '<a href="/aptrepo/a%22b&#039;c/">a&quot;b&#039;c</a>',
+      );
+      expect(crumbHtml).not.toContain('href="/aptrepo/a"');
     });
 
     it('should include breadcrumb navigation', async () => {
@@ -295,6 +341,47 @@ describe('Directory Listing', () => {
       const html = await htmlRes.text();
       expect(html).not.toContain('href=""');
       expect(html).toContain('href="Release"');
+    });
+
+    it('breaks on repeated R2 list cursor without looping redundantly or duplicating objects', async () => {
+      const bucket = getMockBucket(env);
+      const now = new Date();
+      let calls = 0;
+      const listSpy = vi.spyOn(bucket, 'list').mockImplementation(async (options) => {
+        calls++;
+        if (!options?.cursor) {
+          return {
+            objects: [{ key: 'aptrepo/pool/a.deb', size: 10, uploaded: now }],
+            truncated: true,
+            cursor: 'stuck-cursor',
+            delimitedPrefixes: [],
+          };
+        }
+        // Buggy listing repeats the same cursor and overlaps an object
+        return {
+          objects: [
+            { key: 'aptrepo/pool/a.deb', size: 10, uploaded: now },
+            { key: 'aptrepo/pool/b.deb', size: 20, uploaded: now },
+          ],
+          truncated: true,
+          cursor: 'stuck-cursor',
+          delimitedPrefixes: [],
+        };
+      });
+
+      const res = await worker.fetch(
+        createMockRequest('https://repo.yams.dev/aptrepo/pool/', {
+          headers: { Accept: 'application/json' },
+        }),
+        env,
+        ctx,
+      );
+
+      expect(res.status).toBe(200);
+      expect(calls).toBe(2);
+      expect(listSpy).toHaveBeenCalledTimes(2);
+      const json = (await res.json()) as JsonObject;
+      expect(json.files).toEqual(['a.deb', 'b.deb']);
     });
   });
 });

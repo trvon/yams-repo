@@ -354,6 +354,16 @@ describe("Plugin Registry API", () => {
 			);
 			expect(badManifestRes.status).toBe(502);
 			expect(badManifestRes.headers.get("Cache-Control")).toBe("no-store");
+			expect(badManifestRes.headers.get("X-Content-Type-Options")).toBe(
+				"nosniff",
+			);
+			expect(badManifestRes.headers.get("X-Frame-Options")).toBe("DENY");
+			const badManifestText = await badManifestRes.text();
+			expect(badManifestText).not.toContain("plugins/broken/manifest.json");
+			expect(badManifestText).not.toContain("SyntaxError");
+			expect(JSON.parse(badManifestText)).toEqual({
+				error: "Invalid plugin manifest",
+			});
 
 			const nonObjManifestRes = await worker.fetch(
 				createMockRequest("https://repo.yams.dev/api/v1/plugins/notobj/0.1.0"),
@@ -362,6 +372,11 @@ describe("Plugin Registry API", () => {
 			);
 			expect(nonObjManifestRes.status).toBe(502);
 			expect(nonObjManifestRes.headers.get("Cache-Control")).toBe("no-store");
+			const nonObjText = await nonObjManifestRes.text();
+			expect(nonObjText).not.toContain("plugins/notobj/0.1.0/manifest.json");
+			expect(JSON.parse(nonObjText)).toEqual({
+				error: "Invalid plugin manifest",
+			});
 
 			const tooLargeRes = await worker.fetch(
 				createMockRequest(
@@ -380,6 +395,44 @@ describe("Plugin Registry API", () => {
 			);
 			expect(tooLargeRes.status).toBe(413);
 			expect(tooLargeRes.headers.get("Cache-Control")).toBe("no-store");
+			expect(tooLargeRes.headers.get("X-Content-Type-Options")).toBe("nosniff");
+			expect(tooLargeRes.headers.get("X-Frame-Options")).toBe("DENY");
+		});
+
+		it("logs manifestKey and parser detail server-side via console.warn on 502", async () => {
+			const bucket = getMockBucket(env);
+			bucket.set("plugins/broken/manifest.json", "{not-json");
+			bucket.set("plugins/notobj/0.1.0/manifest.json", "[1, 2, 3]");
+
+			const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+			try {
+				const res1 = await worker.fetch(
+					createMockRequest("https://repo.yams.dev/api/v1/plugins/broken"),
+					env,
+					ctx,
+				);
+				expect(res1.status).toBe(502);
+				expect(await res1.json()).toEqual({ error: "Invalid plugin manifest" });
+
+				const res2 = await worker.fetch(
+					createMockRequest("https://repo.yams.dev/api/v1/plugins/notobj/0.1.0"),
+					env,
+					ctx,
+				);
+				expect(res2.status).toBe(502);
+				expect(await res2.json()).toEqual({ error: "Invalid plugin manifest" });
+
+				expect(warnSpy).toHaveBeenCalledTimes(2);
+				expect(String(warnSpy.mock.calls[0][0])).toContain(
+					"plugins/broken/manifest.json",
+				);
+				expect(String(warnSpy.mock.calls[0][1])).toContain("SyntaxError");
+				expect(String(warnSpy.mock.calls[1][0])).toContain(
+					"plugins/notobj/0.1.0/manifest.json",
+				);
+			} finally {
+				warnSpy.mockRestore();
+			}
 		});
 	});
 
@@ -1029,6 +1082,58 @@ describe("Plugin Registry API", () => {
 			const body = (await res.json()) as JsonObject;
 			expect(listSpy).toHaveBeenCalledTimes(10);
 			expect(body.versions).toHaveLength(20);
+		});
+
+		it("skips cache.put when an R2 get() throws a transient error during catalog batching", async () => {
+			const bucket = getMockBucket(env);
+			bucket.set(
+				"plugins/good_a/manifest.json",
+				JSON.stringify({
+					name: "good_a",
+					version: "1.0.0",
+					description: "Valid plugin",
+				}),
+			);
+			bucket.set(
+				"plugins/flaky_b/manifest.json",
+				JSON.stringify({
+					name: "flaky_b",
+					version: "1.0.0",
+					description: "Transient failure plugin",
+				}),
+			);
+
+			const cache = new MockCache();
+			(env as Env & { REPOSITORY_CACHE: Cache }).REPOSITORY_CACHE =
+				cache as unknown as Cache;
+
+			const origGet = bucket.get.bind(bucket);
+			vi.spyOn(bucket, "get").mockImplementation(async (key: string) => {
+				if (key === "plugins/flaky_b/manifest.json") {
+					throw new Error("Transient R2 network timeout");
+				}
+				return origGet(key);
+			});
+
+			const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+			try {
+				const res = await worker.fetch(
+					createMockRequest("https://repo.yams.dev/api/v1/plugins"),
+					env,
+					ctx,
+				);
+				await ctx.flush();
+
+				expect(res.status).toBe(200);
+				expect(res.headers.get("Cache-Control")).toBe("no-store");
+				const body = (await res.json()) as JsonObject;
+				expect(body.plugins).toHaveLength(1);
+				expect(body.plugins[0].name).toBe("good_a");
+				expect(cache.storedKeys).toEqual([]);
+				expect(warnSpy).toHaveBeenCalledTimes(1);
+			} finally {
+				warnSpy.mockRestore();
+			}
 		});
 	});
 });

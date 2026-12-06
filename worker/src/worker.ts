@@ -81,6 +81,9 @@ const SECURITY_HEADERS: Record<string, string> = {
 	"Permissions-Policy": "geolocation=(), microphone=(), camera=()",
 };
 
+const HTML_CSP =
+	"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'";
+
 const TEXT_TYPES: Record<string, string> = {
 	".json": "application/json; charset=utf-8",
 	".txt": "text/plain; charset=utf-8",
@@ -125,12 +128,14 @@ function addSecurityHeaders(h: Headers) {
 }
 
 function notFound(msg: string, cfId?: string) {
+	const headers = new Headers({
+		"Content-Type": "application/json; charset=utf-8",
+		"Cache-Control": "no-store",
+	});
+	addSecurityHeaders(headers);
 	return new Response(JSON.stringify({ error: msg, cfRay: cfId }), {
 		status: 404,
-		headers: {
-			"Content-Type": "application/json; charset=utf-8",
-			"Cache-Control": "no-store",
-		},
+		headers,
 	});
 }
 
@@ -274,7 +279,6 @@ function ifNoneMatchMatches(
 	if (!targetOpaque) return false;
 
 	for (const candidate of splitIfNoneMatchTags(trimmedHeader)) {
-		if (candidate === "*") return true;
 		if (stripWeakPrefix(candidate) === targetOpaque) {
 			return true;
 		}
@@ -294,7 +298,9 @@ async function listAllR2(
 	maxPages = DEFAULT_R2_MAX_PAGES,
 ): Promise<R2ListingResult> {
 	const objects: R2Object[] = [];
+	const seenObjectKeys = new Set<string>();
 	const prefixSet = new Set<string>();
+	const seenCursors = new Set<string>();
 	let cursor: string | undefined;
 	let truncated = false;
 
@@ -302,7 +308,12 @@ async function listAllR2(
 		const listing = await bucket.list(
 			cursor ? { ...options, cursor } : options,
 		);
-		objects.push(...listing.objects);
+		for (const obj of listing.objects) {
+			if (!seenObjectKeys.has(obj.key)) {
+				seenObjectKeys.add(obj.key);
+				objects.push(obj);
+			}
+		}
 		for (const p of listing.delimitedPrefixes) {
 			prefixSet.add(p);
 		}
@@ -311,9 +322,10 @@ async function listAllR2(
 			break;
 		}
 		truncated = true;
-		if (!listing.cursor) {
+		if (!listing.cursor || seenCursors.has(listing.cursor)) {
 			break;
 		}
+		seenCursors.add(listing.cursor);
 		cursor = listing.cursor;
 	}
 
@@ -433,9 +445,11 @@ async function serveObjectOrDirectory(
 
 			if (listing.objects.length > 0) {
 				// This is a directory, redirect to add trailing slash
+				const redirectHeaders = new Headers({ Location: displayPath + "/" });
+				addSecurityHeaders(redirectHeaders);
 				return new Response(null, {
 					status: 301,
-					headers: { Location: displayPath + "/" },
+					headers: redirectHeaders,
 				});
 			}
 		}
@@ -541,8 +555,13 @@ function repositoryKey(prefix: string, routePrefix: string, path: string): strin
 function resolveRepositoryRoute(path: string, env: Env): RepositoryRoute | null {
 	if (isRepositoryCandidate(path) && isUnsafeRepositoryPath(path)) return null;
 
+	const latestManifest = env.LATEST_MANIFEST || "latest.json";
+
 	if (path === "/experimental/latest.json") {
-		return { channel: "experimental", key: "experimental/latest.json" };
+		return {
+			channel: "experimental",
+			key: `experimental/${latestManifest}`,
+		};
 	}
 
 	const experimentalRoutes = [
@@ -560,7 +579,7 @@ function resolveRepositoryRoute(path: string, env: Env): RepositoryRoute | null 
 	}
 
 	if (path === "/latest.json") {
-		return { channel: "stable", key: env.LATEST_MANIFEST };
+		return { channel: "stable", key: latestManifest };
 	}
 	if (path === "/gpg.key") {
 		return { channel: "stable", key: "gpg.key" };
@@ -615,6 +634,10 @@ function escapeHtml(unsafe: string): string {
 		.replace(/'/g, "&#039;");
 }
 
+function encodePathForHref(path: string): string {
+	return path.split("/").map(encodeURIComponent).join("/");
+}
+
 function formatBytes(bytes: number): string {
 	if (bytes === 0) return "0 B";
 	const k = 1024;
@@ -654,6 +677,9 @@ async function listDirectory(
 				? "application/json; charset=utf-8"
 				: "text/html; charset=utf-8",
 		);
+		if (!acceptJson) {
+			headers.set("Content-Security-Policy", HTML_CSP);
+		}
 		return new Response(null, { status: 200, headers });
 	}
 
@@ -766,7 +792,7 @@ async function listDirectory(
 					(entry) => `
       <tr>
         <td class="name ${entry.isDir ? "dir" : ""}">
-          <a href="${escapeHtml(entry.name)}">${escapeHtml(entry.name)}</a>
+          <a href="${escapeHtml(encodePathForHref(entry.name))}">${escapeHtml(entry.name)}</a>
         </td>
         <td class="size">${entry.isDir ? "-" : formatBytes(entry.size)}</td>
         <td class="modified">${entry.isDir ? "-" : entry.modified.toISOString().replace("T", " ").substring(0, 19)}</td>
@@ -779,6 +805,7 @@ async function listDirectory(
 </html>`;
 
 	headers.set("Content-Type", "text/html; charset=utf-8");
+	headers.set("Content-Security-Policy", HTML_CSP);
 	return new Response(html, { headers });
 }
 
@@ -790,8 +817,10 @@ function generateBreadcrumbs(path: string): string {
 
 	let currentPath = "";
 	for (const part of parts) {
-		currentPath += "/" + part;
-		breadcrumbs.push(` / <a href="${currentPath}/">${escapeHtml(part)}</a>`);
+		currentPath += "/" + encodeURIComponent(part);
+		breadcrumbs.push(
+			` / <a href="${escapeHtml(currentPath)}/">${escapeHtml(part)}</a>`,
+		);
 	}
 
 	breadcrumbs.push("</div>");
@@ -875,12 +904,12 @@ function parsePluginManifest(
 function invalidManifestResponse(
 	parsed: Extract<ParseManifestResult, { ok: false }>,
 ): Response {
-	return jsonResponse(
-		parsed.detail
-			? { error: parsed.error, detail: parsed.detail }
-			: { error: parsed.error },
-		502,
-	);
+	if (parsed.detail) {
+		console.warn(parsed.error, parsed.detail);
+	} else {
+		console.warn(parsed.error);
+	}
+	return jsonResponse({ error: "Invalid plugin manifest" }, 502);
 }
 
 function jsonResponse(
@@ -936,6 +965,7 @@ async function handlePluginApiList(
 		description: unknown;
 		downloads: number;
 	}> = [];
+	let hadFetchError = false;
 
 	// Fetch manifests with bounded concurrency; skip individual missing/malformed manifests
 	for (let i = 0; i < pluginNames.length; i += PLUGIN_MANIFEST_BATCH_SIZE) {
@@ -969,6 +999,7 @@ async function handlePluginApiList(
 							typeof manifest.downloads === "number" ? manifest.downloads : 0,
 					};
 				} catch (error) {
+					hadFetchError = true;
 					console.warn(
 						`Skipping plugin '${pluginName}': failed to load ${manifestKey}:`,
 						error,
@@ -985,8 +1016,11 @@ async function handlePluginApiList(
 		}
 	}
 
-	const response = jsonResponse({ plugins }, 200, 60);
-	if (cache && cacheRequest) {
+	const response = jsonResponse({ plugins }, 200, hadFetchError ? 0 : 60);
+	if (hadFetchError) {
+		response.headers.set("Cache-Control", "no-store");
+	}
+	if (cache && cacheRequest && !hadFetchError) {
 		ctx.waitUntil(
 			cache.put(cacheRequest, response.clone()).catch((error: unknown) => {
 				console.warn("Plugin list cache put failed:", error);
@@ -1223,6 +1257,7 @@ async function handlePluginApi(
 	// Handle OPTIONS preflight
 	if (req.method === "OPTIONS") {
 		const headers = new Headers();
+		addSecurityHeaders(headers);
 		addCorsHeaders(headers);
 		headers.set("Access-Control-Max-Age", "86400");
 		return new Response(null, { status: 204, headers });
@@ -1331,9 +1366,11 @@ async function handleRequest(
 			null,
 			2,
 		);
-		return new Response(req.method === "HEAD" ? null : body, {
-			headers: { "Content-Type": "application/json; charset=utf-8" },
+		const headers = new Headers({
+			"Content-Type": "application/json; charset=utf-8",
 		});
+		addSecurityHeaders(headers);
+		return new Response(req.method === "HEAD" ? null : body, { headers });
 	}
 
 	const repositoryRoute = resolveRepositoryRoute(repositoryPath, env);
@@ -1386,19 +1423,19 @@ export default {
 		try {
 			return maybeStripBodyForHead(req, await handleRequest(req, env, ctx));
 		} catch (err) {
-			console.error("Worker unhandled error:", err);
+			const cfRay = req.headers.get("CF-Ray") || undefined;
+			console.error("Worker unhandled error:", { cfRay, error: err });
+			const headers = new Headers({
+				"Content-Type": "application/json; charset=utf-8",
+				"Cache-Control": "no-store",
+			});
+			addSecurityHeaders(headers);
 			return maybeStripBodyForHead(
 				req,
-				new Response(
-					JSON.stringify({
-						error: "Internal server error",
-						message: String(err),
-					}),
-					{
-						status: 500,
-						headers: { "Content-Type": "application/json; charset=utf-8" },
-					},
-				),
+				new Response(JSON.stringify({ error: "Internal Server Error" }), {
+					status: 500,
+					headers,
+				}),
 			);
 		}
 	},
