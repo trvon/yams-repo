@@ -45,13 +45,17 @@ jobs:
         env:
           WRANGLER_SEND_METRICS: 'false'
         run: |
-          output="$(npx wrangler deploy --dry-run --outdir /tmp/wrangler-dry-run 2>&1)"
+          status=0
+          output="$(npx wrangler deploy --dry-run --outdir /tmp/wrangler-dry-run 2>&1)" || status=$?
           printf '%s\n' "$output"
-          if printf '%s\n' "$output" | grep -q 'Processing wrangler.toml configuration:'; then
+          if [ "$status" -ne 0 ]; then
+            exit "$status"
+          fi
+          if grep -q 'Processing wrangler.toml configuration:' <<< "$output"; then
             echo "Wrangler reported wrangler.toml configuration warnings" >&2
             exit 1
           fi
-          if ! printf '%s\n' "$output" | grep -q 'env\.RATE_LIMITER'; then
+          if ! grep -q 'env\.RATE_LIMITER' <<< "$output"; then
             echo "Expected RATE_LIMITER binding in Wrangler dry-run output" >&2
             exit 1
           fi

@@ -3,6 +3,7 @@ import worker from "../src/worker";
 import {
 	createMockEnv,
 	createMockRequest,
+	MockCache,
 	MockExecutionContext,
 	getMockBucket,
 } from "./mocks";
@@ -294,7 +295,7 @@ describe("Plugin Registry API", () => {
 			expect(res.headers.get("Cache-Control")).toContain("max-age");
 		});
 
-		it("should cache specific version metadata longer", async () => {
+		it("should cache specific version metadata longer than latest", async () => {
 			getMockBucket(env).set(
 				"plugins/yams_ghidra/0.1.0/manifest.json",
 				JSON.stringify({
@@ -303,17 +304,82 @@ describe("Plugin Registry API", () => {
 				}),
 			);
 
-			const req = createMockRequest(
-				"https://repo.yams.dev/api/v1/plugins/yams_ghidra/0.1.0",
+			const versionRes = await worker.fetch(
+				createMockRequest(
+					"https://repo.yams.dev/api/v1/plugins/yams_ghidra/0.1.0",
+				),
+				env,
+				ctx,
 			);
-			const res = await worker.fetch(req, env, ctx);
+			expect(versionRes.headers.get("Cache-Control")).toBe(
+				"public, max-age=86400",
+			);
 
-			const cacheControl = res.headers.get("Cache-Control");
-			expect(cacheControl).toContain("max-age");
-			// Version-specific should cache longer than list
-			expect(
-				parseInt(cacheControl!.match(/max-age=(\d+)/)![1]),
-			).toBeGreaterThan(300);
+			const latestRes = await worker.fetch(
+				createMockRequest(
+					"https://repo.yams.dev/api/v1/plugins/yams_ghidra/latest",
+				),
+				env,
+				ctx,
+			);
+			expect(latestRes.status).toBe(200);
+			expect(latestRes.headers.get("Cache-Control")).toBe("public, max-age=60");
+		});
+
+		it("defaults error responses (400, 404, 413, 502) to Cache-Control: no-store", async () => {
+			const bucket = getMockBucket(env);
+			bucket.set("plugins/broken/manifest.json", "{not-json");
+			bucket.set("plugins/notobj/0.1.0/manifest.json", "[1, 2, 3]");
+
+			const notFoundRes = await worker.fetch(
+				createMockRequest("https://repo.yams.dev/api/v1/plugins/missing"),
+				env,
+				ctx,
+			);
+			expect(notFoundRes.status).toBe(404);
+			expect(notFoundRes.headers.get("Cache-Control")).toBe("no-store");
+
+			const badNameRes = await worker.fetch(
+				createMockRequest("https://repo.yams.dev/api/v1/plugins/bad$name"),
+				env,
+				ctx,
+			);
+			expect(badNameRes.status).toBe(400);
+			expect(badNameRes.headers.get("Cache-Control")).toBe("no-store");
+
+			const badManifestRes = await worker.fetch(
+				createMockRequest("https://repo.yams.dev/api/v1/plugins/broken"),
+				env,
+				ctx,
+			);
+			expect(badManifestRes.status).toBe(502);
+			expect(badManifestRes.headers.get("Cache-Control")).toBe("no-store");
+
+			const nonObjManifestRes = await worker.fetch(
+				createMockRequest("https://repo.yams.dev/api/v1/plugins/notobj/0.1.0"),
+				env,
+				ctx,
+			);
+			expect(nonObjManifestRes.status).toBe(502);
+			expect(nonObjManifestRes.headers.get("Cache-Control")).toBe("no-store");
+
+			const tooLargeRes = await worker.fetch(
+				createMockRequest(
+					"https://repo.yams.dev/api/v1/plugins/yams_ghidra/install",
+					{
+						method: "POST",
+						headers: {
+							"Content-Type": "application/json",
+							"Content-Length": "5000",
+						},
+						body: "x".repeat(5000),
+					},
+				),
+				env,
+				ctx,
+			);
+			expect(tooLargeRes.status).toBe(413);
+			expect(tooLargeRes.headers.get("Cache-Control")).toBe("no-store");
 		});
 	});
 
@@ -545,6 +611,424 @@ describe("Plugin Registry API", () => {
 				const res = await worker.fetch(req, env, ctx);
 				expect(res.status, JSON.stringify(payload)).toBe(400);
 			}
+		});
+	});
+
+	describe("SemVer 2.0.0 sorting and non-version directory filtering", () => {
+		it("sorts versions according to SemVer 2.0.0 section 11 precedence", async () => {
+			const bucket = getMockBucket(env);
+			const inputVersions = [
+				"1.0.0-alpha",
+				"1.0.0-beta.2",
+				"1.0.0-rc.1",
+				"1.0.0",
+				"1.0.0-alpha.beta",
+				"1.0.0-beta.11",
+				"1.0.0-alpha.1",
+				"1.0.0-beta",
+				"2.0.0",
+				"10.0.0",
+				"1.0.0-10",
+				"1.0.0-2",
+				"1.0.0-A",
+				"1.0.0-alpha.1.0",
+			];
+			for (const version of inputVersions) {
+				bucket.set(
+					`plugins/yams_ghidra/${version}/manifest.json`,
+					JSON.stringify({ name: "yams_ghidra", version }),
+				);
+			}
+
+			const versionsRes = await worker.fetch(
+				createMockRequest(
+					"https://repo.yams.dev/api/v1/plugins/yams_ghidra/versions",
+				),
+				env,
+				ctx,
+			);
+			expect(versionsRes.status).toBe(200);
+			const body = (await versionsRes.json()) as JsonObject;
+			expect(body.versions).toEqual([
+				"10.0.0",
+				"2.0.0",
+				"1.0.0",
+				"1.0.0-rc.1",
+				"1.0.0-beta.11",
+				"1.0.0-beta.2",
+				"1.0.0-beta",
+				"1.0.0-alpha.beta",
+				"1.0.0-alpha.1.0",
+				"1.0.0-alpha.1",
+				"1.0.0-alpha",
+				"1.0.0-A",
+				"1.0.0-10",
+				"1.0.0-2",
+			]);
+
+			const latestRes = await worker.fetch(
+				createMockRequest(
+					"https://repo.yams.dev/api/v1/plugins/yams_ghidra/latest",
+				),
+				env,
+				ctx,
+			);
+			expect(latestRes.status).toBe(200);
+			expect(latestRes.headers.get("Cache-Control")).toBe("public, max-age=60");
+			const latestBody = (await latestRes.json()) as JsonObject;
+			expect(latestBody.version).toBe("10.0.0");
+		});
+
+		it("ranks stable release higher than prerelease in /latest", async () => {
+			const bucket = getMockBucket(env);
+			bucket.set(
+				"plugins/yams_ghidra/1.0.0-rc.1/manifest.json",
+				JSON.stringify({ name: "yams_ghidra", version: "1.0.0-rc.1" }),
+			);
+			bucket.set(
+				"plugins/yams_ghidra/1.0.0/manifest.json",
+				JSON.stringify({ name: "yams_ghidra", version: "1.0.0" }),
+			);
+
+			const res = await worker.fetch(
+				createMockRequest(
+					"https://repo.yams.dev/api/v1/plugins/yams_ghidra/latest",
+				),
+				env,
+				ctx,
+			);
+			expect(res.status).toBe(200);
+			const body = (await res.json()) as JsonObject;
+			expect(body.version).toBe("1.0.0");
+		});
+
+		it("ignores non-SemVer subdirectories in /versions and /latest", async () => {
+			const bucket = getMockBucket(env);
+			bucket.set("plugins/yams_ghidra/assets/icon.png", "png");
+			bucket.set("plugins/yams_ghidra/docs/README.md", "readme");
+			bucket.set("plugins/yams_ghidra/v9.9.9/manifest.json", "{}");
+			bucket.set("plugins/yams_ghidra/01.0.0/manifest.json", "{}");
+			bucket.set("plugins/yams_ghidra/1.0/manifest.json", "{}");
+			bucket.set("plugins/yams_ghidra/1.0.0-01/manifest.json", "{}");
+			bucket.set(
+				"plugins/yams_ghidra/0.2.0/manifest.json",
+				JSON.stringify({ name: "yams_ghidra", version: "0.2.0" }),
+			);
+
+			const versionsRes = await worker.fetch(
+				createMockRequest(
+					"https://repo.yams.dev/api/v1/plugins/yams_ghidra/versions",
+				),
+				env,
+				ctx,
+			);
+			expect(versionsRes.status).toBe(200);
+			const versionsBody = (await versionsRes.json()) as JsonObject;
+			expect(versionsBody.versions).toEqual(["0.2.0"]);
+
+			const latestRes = await worker.fetch(
+				createMockRequest(
+					"https://repo.yams.dev/api/v1/plugins/yams_ghidra/latest",
+				),
+				env,
+				ctx,
+			);
+			expect(latestRes.status).toBe(200);
+			const latestBody = (await latestRes.json()) as JsonObject;
+			expect(latestBody.version).toBe("0.2.0");
+		});
+
+		it("returns 404 when only non-SemVer subdirectories exist", async () => {
+			const bucket = getMockBucket(env);
+			bucket.set("plugins/yams_ghidra/assets/icon.png", "png");
+
+			const versionsRes = await worker.fetch(
+				createMockRequest(
+					"https://repo.yams.dev/api/v1/plugins/yams_ghidra/versions",
+				),
+				env,
+				ctx,
+			);
+			expect(versionsRes.status).toBe(404);
+
+			const latestRes = await worker.fetch(
+				createMockRequest(
+					"https://repo.yams.dev/api/v1/plugins/yams_ghidra/latest",
+				),
+				env,
+				ctx,
+			);
+			expect(latestRes.status).toBe(404);
+		});
+
+		it("skips incomplete version folders missing manifest.json in /latest", async () => {
+			const bucket = getMockBucket(env);
+			bucket.set("plugins/yams_ghidra/0.4.0/plugin.tar.gz", "incomplete");
+			bucket.set("plugins/yams_ghidra/0.3.0/notes.txt", "incomplete");
+			bucket.set(
+				"plugins/yams_ghidra/0.2.0/manifest.json",
+				JSON.stringify({ name: "yams_ghidra", version: "0.2.0" }),
+			);
+
+			const res = await worker.fetch(
+				createMockRequest(
+					"https://repo.yams.dev/api/v1/plugins/yams_ghidra/latest",
+				),
+				env,
+				ctx,
+			);
+			expect(res.status).toBe(200);
+			expect(res.headers.get("Cache-Control")).toBe("public, max-age=60");
+			const body = (await res.json()) as JsonObject;
+			expect(body.version).toBe("0.2.0");
+		});
+
+		it("returns 404 in /latest when all version folders are missing manifest.json", async () => {
+			const bucket = getMockBucket(env);
+			bucket.set("plugins/yams_ghidra/0.2.0/plugin.tar.gz", "incomplete");
+			bucket.set("plugins/yams_ghidra/0.1.0/plugin.tar.gz", "incomplete");
+
+			const res = await worker.fetch(
+				createMockRequest(
+					"https://repo.yams.dev/api/v1/plugins/yams_ghidra/latest",
+				),
+				env,
+				ctx,
+			);
+			expect(res.status).toBe(404);
+			expect(res.headers.get("Cache-Control")).toBe("no-store");
+		});
+	});
+
+	describe("Plugin catalog batching, fault tolerance, caching, and pagination", () => {
+		it("fetches manifests with bounded concurrency (batch size <= 6)", async () => {
+			const bucket = getMockBucket(env);
+			for (let i = 1; i <= 15; i++) {
+				const name = `plugin_${String(i).padStart(2, "0")}`;
+				bucket.set(
+					`plugins/${name}/manifest.json`,
+					JSON.stringify({
+						name,
+						version: "1.0.0",
+						description: `Plugin ${i}`,
+						downloads: i,
+					}),
+				);
+			}
+
+			let inFlight = 0;
+			let maxInFlight = 0;
+			const origGet = bucket.get.bind(bucket);
+			vi.spyOn(bucket, "get").mockImplementation(async (key: string) => {
+				inFlight++;
+				maxInFlight = Math.max(maxInFlight, inFlight);
+				await new Promise((resolve) => setTimeout(resolve, 5));
+				try {
+					return await origGet(key);
+				} finally {
+					inFlight--;
+				}
+			});
+
+			const res = await worker.fetch(
+				createMockRequest("https://repo.yams.dev/api/v1/plugins"),
+				env,
+				ctx,
+			);
+			expect(res.status).toBe(200);
+			const body = (await res.json()) as JsonObject;
+			expect(body.plugins).toHaveLength(15);
+			expect(maxInFlight).toBeGreaterThan(1);
+			expect(maxInFlight).toBeLessThanOrEqual(6);
+		});
+
+		it("skips and logs missing or malformed manifests instead of returning 502", async () => {
+			const bucket = getMockBucket(env);
+			bucket.set(
+				"plugins/good_a/manifest.json",
+				JSON.stringify({
+					name: "good_a",
+					version: "1.0.0",
+					description: "Valid plugin A",
+				}),
+			);
+			bucket.set("plugins/bad_json/manifest.json", "{broken json");
+			bucket.set("plugins/non_object/manifest.json", JSON.stringify(["array"]));
+			bucket.set("plugins/missing_manifest/0.1.0/plugin.tar.gz", "tarball");
+			bucket.set(
+				"plugins/good_b/manifest.json",
+				JSON.stringify({
+					name: "good_b",
+					version: "2.0.0",
+					description: "Valid plugin B",
+					downloads: 42,
+				}),
+			);
+
+			const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+			try {
+				const res = await worker.fetch(
+					createMockRequest("https://repo.yams.dev/api/v1/plugins"),
+					env,
+					ctx,
+				);
+				expect(res.status).toBe(200);
+				const body = (await res.json()) as JsonObject;
+				expect(body.plugins).toEqual([
+					{
+						name: "good_a",
+						version: "1.0.0",
+						description: "Valid plugin A",
+						downloads: 0,
+					},
+					{
+						name: "good_b",
+						version: "2.0.0",
+						description: "Valid plugin B",
+						downloads: 42,
+					},
+				]);
+				expect(warnSpy).toHaveBeenCalledTimes(3);
+			} finally {
+				warnSpy.mockRestore();
+			}
+		});
+
+		it("caches assembled 200 catalog JSON with clean synthetic GET cache key", async () => {
+			const bucket = getMockBucket(env);
+			bucket.set(
+				"plugins/yams_ghidra/manifest.json",
+				JSON.stringify({
+					name: "yams_ghidra",
+					version: "0.1.0",
+					description: "Ghidra plugin",
+				}),
+			);
+			const cache = new MockCache();
+			(env as Env & { REPOSITORY_CACHE: Cache }).REPOSITORY_CACHE =
+				cache as unknown as Cache;
+
+			const listSpy = vi.spyOn(bucket, "list");
+			const getSpy = vi.spyOn(bucket, "get");
+
+			// Cold GET with noisy query string populates cache under clean synthetic key
+			const first = await worker.fetch(
+				createMockRequest(
+					"https://repo.yams.dev/api/v1/plugins?cachebust=12345",
+				),
+				env,
+				ctx,
+			);
+			await ctx.flush();
+
+			expect(first.status).toBe(200);
+			expect(first.headers.get("Cache-Control")).toBe("public, max-age=60");
+			expect((await first.json() as JsonObject).plugins).toHaveLength(1);
+			expect(listSpy).toHaveBeenCalledTimes(1);
+			expect(getSpy).toHaveBeenCalledTimes(1);
+			expect(cache.storedKeys).toEqual([
+				"https://repo.yams.dev/__yams_plugin_cache/v1/plugins",
+			]);
+			expect(cache.matchedMethods).toEqual(["GET"]);
+
+			// Subsequent GET with different query string hits cache without calling R2
+			const second = await worker.fetch(
+				createMockRequest("https://repo.yams.dev/api/v1/plugins?other=999"),
+				env,
+				ctx,
+			);
+			expect(second.status).toBe(200);
+			expect((await second.json() as JsonObject).plugins).toHaveLength(1);
+			expect(listSpy).toHaveBeenCalledTimes(1);
+			expect(getSpy).toHaveBeenCalledTimes(1);
+
+			// Subsequent HEAD also hits the same GET cache key and returns empty body
+			const headRes = await worker.fetch(
+				createMockRequest("https://repo.yams.dev/api/v1/plugins", {
+					method: "HEAD",
+				}),
+				env,
+				ctx,
+			);
+			expect(headRes.status).toBe(200);
+			expect(await headRes.text()).toBe("");
+			expect(listSpy).toHaveBeenCalledTimes(1);
+			expect(getSpy).toHaveBeenCalledTimes(1);
+			expect(cache.matchedMethods).toEqual(["GET", "GET", "GET"]);
+		});
+
+		it("paginates across multiple R2 pages for plugin list, versions, and latest", async () => {
+			const bucket = getMockBucket(env);
+			bucket.setPageLimit(2);
+
+			// 5 plugins -> 3 R2 list pages
+			for (let i = 1; i <= 5; i++) {
+				const name = `plug_${i}`;
+				bucket.set(
+					`plugins/${name}/manifest.json`,
+					JSON.stringify({ name, version: "1.0.0", description: `P${i}` }),
+				);
+			}
+			// 5 versions for plug_1 -> 3 R2 list pages
+			for (let v = 1; v <= 5; v++) {
+				bucket.set(
+					`plugins/plug_1/0.${v}.0/manifest.json`,
+					JSON.stringify({ name: "plug_1", version: `0.${v}.0` }),
+				);
+			}
+
+			const listRes = await worker.fetch(
+				createMockRequest("https://repo.yams.dev/api/v1/plugins"),
+				env,
+				ctx,
+			);
+			expect(listRes.status).toBe(200);
+			expect(((await listRes.json()) as JsonObject).plugins).toHaveLength(5);
+
+			const versionsRes = await worker.fetch(
+				createMockRequest("https://repo.yams.dev/api/v1/plugins/plug_1/versions"),
+				env,
+				ctx,
+			);
+			expect(versionsRes.status).toBe(200);
+			expect(((await versionsRes.json()) as JsonObject).versions).toEqual([
+				"0.5.0",
+				"0.4.0",
+				"0.3.0",
+				"0.2.0",
+				"0.1.0",
+			]);
+
+			const latestRes = await worker.fetch(
+				createMockRequest("https://repo.yams.dev/api/v1/plugins/plug_1/latest"),
+				env,
+				ctx,
+			);
+			expect(latestRes.status).toBe(200);
+			expect(((await latestRes.json()) as JsonObject).version).toBe("0.5.0");
+		});
+
+		it("bounds R2 pagination to 10 pages maximum", async () => {
+			const bucket = getMockBucket(env);
+			bucket.setPageLimit(2);
+			// 25 versions -> would need 13 pages, should stop after 10 pages (20 entries)
+			for (let v = 1; v <= 25; v++) {
+				bucket.set(
+					`plugins/many/0.${v}.0/manifest.json`,
+					JSON.stringify({ name: "many", version: `0.${v}.0` }),
+				);
+			}
+
+			const listSpy = vi.spyOn(bucket, "list");
+			const res = await worker.fetch(
+				createMockRequest("https://repo.yams.dev/api/v1/plugins/many/versions"),
+				env,
+				ctx,
+			);
+			expect(res.status).toBe(200);
+			const body = (await res.json()) as JsonObject;
+			expect(listSpy).toHaveBeenCalledTimes(10);
+			expect(body.versions).toHaveLength(20);
 		});
 	});
 });

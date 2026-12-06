@@ -73,6 +73,11 @@ export class MockR2Bucket {
 		string,
 		{ content: ArrayBuffer; etag: string; uploaded?: Date }
 	> = new Map();
+	private defaultPageLimit = 1000;
+
+	setPageLimit(limit: number): void {
+		this.defaultPageLimit = limit;
+	}
 
 	set(key: string, content: string | ArrayBuffer, etag?: string): void {
 		const buffer: ArrayBuffer =
@@ -122,27 +127,51 @@ export class MockR2Bucket {
 		prefix?: string;
 		delimiter?: string;
 		limit?: number;
-	}): Promise<{
-		objects: Array<{ key: string; size: number; uploaded: Date }>;
-		truncated: boolean;
-		delimitedPrefixes: string[];
-	}> {
+		cursor?: string;
+	}): Promise<
+		| {
+				objects: Array<{ key: string; size: number; uploaded: Date }>;
+				truncated: true;
+				cursor: string;
+				delimitedPrefixes: string[];
+		  }
+		| {
+				objects: Array<{ key: string; size: number; uploaded: Date }>;
+				truncated: false;
+				delimitedPrefixes: string[];
+		  }
+	> {
 		const prefix = options?.prefix || "";
 		const delimiter = options?.delimiter;
-		const limit = options?.limit || 1000;
+		const limit =
+			options?.limit !== undefined
+				? Math.min(options.limit, this.defaultPageLimit)
+				: this.defaultPageLimit;
+		const offset = options?.cursor ? Number(options.cursor) : 0;
 
-		const matchingKeys = Array.from(this.objects.keys()).filter((key) =>
-			key.startsWith(prefix),
-		);
+		const matchingKeys = Array.from(this.objects.keys())
+			.filter((key) => key.startsWith(prefix))
+			.sort();
 
 		if (!delimiter) {
+			const pageKeys = matchingKeys.slice(offset, offset + limit);
+			const objects = pageKeys.map((key) => ({
+				key,
+				size: this.objects.get(key)!.content.byteLength,
+				uploaded: this.objects.get(key)!.uploaded || new Date(),
+			}));
+			const nextOffset = offset + limit;
+			if (nextOffset < matchingKeys.length) {
+				return {
+					objects,
+					truncated: true,
+					cursor: String(nextOffset),
+					delimitedPrefixes: [],
+				};
+			}
 			return {
-				objects: matchingKeys.slice(0, limit).map((key) => ({
-					key,
-					size: this.objects.get(key)!.content.byteLength,
-					uploaded: this.objects.get(key)!.uploaded || new Date(),
-				})),
-				truncated: matchingKeys.length > limit,
+				objects,
+				truncated: false,
 				delimitedPrefixes: [],
 			};
 		}
@@ -160,8 +189,9 @@ export class MockR2Bucket {
 				const dirPrefix =
 					prefix + relativePath.substring(0, delimiterIndex + 1);
 				prefixes.add(dirPrefix);
-			} else if (relativePath.length > 0) {
-				// This is a file in the current directory
+			} else {
+				// Includes both files in the current directory and zero-length folder
+				// marker objects (key === prefix), matching Cloudflare R2 behavior.
 				files.push({
 					key,
 					size: this.objects.get(key)!.content.byteLength,
@@ -170,10 +200,53 @@ export class MockR2Bucket {
 			}
 		}
 
+		type PageEntry =
+			| {
+					kind: "object";
+					sortKey: string;
+					value: { key: string; size: number; uploaded: Date };
+			  }
+			| { kind: "prefix"; sortKey: string; value: string };
+
+		const entries: PageEntry[] = [
+			...files.map((value) => ({
+				kind: "object" as const,
+				sortKey: value.key,
+				value,
+			})),
+			...Array.from(prefixes).map((value) => ({
+				kind: "prefix" as const,
+				sortKey: value,
+				value,
+			})),
+		].sort((a, b) => (a.sortKey < b.sortKey ? -1 : a.sortKey > b.sortKey ? 1 : 0));
+
+		const pageEntries = entries.slice(offset, offset + limit);
+		const pageObjects: Array<{ key: string; size: number; uploaded: Date }> =
+			[];
+		const pagePrefixes: string[] = [];
+		for (const entry of pageEntries) {
+			if (entry.kind === "object") {
+				pageObjects.push(entry.value);
+			} else {
+				pagePrefixes.push(entry.value);
+			}
+		}
+
+		const nextOffset = offset + limit;
+		if (nextOffset < entries.length) {
+			return {
+				objects: pageObjects,
+				truncated: true,
+				cursor: String(nextOffset),
+				delimitedPrefixes: pagePrefixes,
+			};
+		}
+
 		return {
-			objects: files.slice(0, limit),
-			truncated: files.length > limit,
-			delimitedPrefixes: Array.from(prefixes).sort(),
+			objects: pageObjects,
+			truncated: false,
+			delimitedPrefixes: pagePrefixes,
 		};
 	}
 
@@ -269,13 +342,45 @@ export function createMockEnv(): Env {
 
 export class MockExecutionContext {
 	public props = {};
+	private pending: Promise<unknown>[] = [];
 
-	waitUntil(_promise: Promise<unknown>): void {
-		// No-op for tests
+	waitUntil(promise: Promise<unknown>): void {
+		this.pending.push(promise);
+	}
+
+	async flush(): Promise<void> {
+		const current = this.pending.splice(0);
+		await Promise.all(current);
 	}
 
 	passThroughOnException(): void {
 		// No-op for tests
+	}
+}
+
+export class MockCache {
+	readonly matchedKeys: string[] = [];
+	readonly storedKeys: string[] = [];
+	readonly matchedMethods: string[] = [];
+	private readonly entries = new Map<string, Response>();
+
+	private key(request: RequestInfo | URL): string {
+		return request instanceof Request ? request.url : String(request);
+	}
+
+	async match(request: RequestInfo | URL): Promise<Response | undefined> {
+		const key = this.key(request);
+		this.matchedKeys.push(key);
+		this.matchedMethods.push(
+			request instanceof Request ? request.method : "GET",
+		);
+		return this.entries.get(key)?.clone();
+	}
+
+	async put(request: RequestInfo | URL, response: Response): Promise<void> {
+		const key = this.key(request);
+		this.storedKeys.push(key);
+		this.entries.set(key, response.clone());
 	}
 }
 
